@@ -100,7 +100,12 @@ td:last-child, th:last-child { padding-right: 18px; }
 tbody tr:hover { background: #fbfdfb; }
 .notes-table { min-width: 850px; }
 .cycle-table { min-width: 525px; }
-.series-table { min-width: 710px; }
+.series-table { min-width: 790px; }
+.series-table td:first-child, .series-table td:last-child { width: 1%; }
+.series-move { display: flex; align-items: center; gap: 2px; white-space: nowrap; }
+.series-grip { display: inline-grid; place-items: center; width: 23px; height: 32px; color: var(--subtle); cursor: grab; touch-action: none; user-select: none; }
+.series-grip:active { cursor: grabbing; }
+.series-table tr.series-drop-target td { background: #e9f5ed; box-shadow: inset 0 2px #4c966d; }
 .cycle-table th, .cycle-table td { padding-block: 7px; }
 .phone-cell { display: inline-flex; align-items: center; gap: 9px; background: transparent; border: 0; text-align: left; padding: 0; }
 .phone-cell strong { font-size: .89rem; font-weight: 690; }

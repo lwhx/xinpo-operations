@@ -1,8 +1,8 @@
 "use client"
 
 import {
-  CalendarClock, CalendarDays, CheckCircle2, ChevronLeft, ChevronRight, 
-  Copy, FileText, FolderOpen, Layers3, Pencil, Phone, Send, Smartphone, Trash2,
+  CalendarClock, CalendarDays, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
+  Copy, FileText, FolderOpen, GripVertical, Layers3, Pencil, Phone, Send, Smartphone, Trash2,
 } from "lucide-react"
 import { useState, type ReactNode } from "react"
 import {
@@ -138,20 +138,51 @@ export function PhonesView({ data, cycles, edit, notes }: { data: Workspace; cyc
   })}</div>
 }
 
-export function SeriesView({ data, edit, copy, notes }: { data: Workspace; edit: (item: Series) => void; copy: (path: string) => void; notes: (id: string) => void }) {
+export function SeriesView({ data, edit, remove, move, copy, notes, saving }: {
+  data: Workspace; edit: (item: Series) => void; remove: (item: Series) => void
+  move: (id: string, index: number) => void; copy: (path: string) => void; notes: (id: string) => void; saving: boolean
+}) {
+  const [target, setTarget] = useState<number | null>(null)
+  function dropPosition(x: number, y: number) {
+    const row = document.elementFromPoint(x, y)?.closest<HTMLTableRowElement>("tr[data-series-position]")
+    return row ? Number(row.dataset.seriesPosition) : null
+  }
   return <section className="card">
-    <header className="card-head"><div><h2>系列路径映射</h2><p>笔记可直接填写完整路径，也可由系列根目录和文件夹名拼接。</p></div></header>
-    <div className="table-scroll"><table className="series-table"><thead><tr><th scope="col">系列文件夹</th><th scope="col">对应手机</th><th scope="col">本地系列根目录</th><th scope="col">操作</th></tr></thead>
-      <tbody>{data.series.map(series => <tr key={series.id}>
+    <header className="card-head"><div><h2>系列路径映射</h2><p>拖动排序手柄或点击上下按钮调整显示顺序。</p></div></header>
+    {!data.series.length ? <Empty>暂无系列文件夹</Empty> : <div className="table-scroll"><table className="series-table" aria-busy={saving}><thead><tr><th scope="col">排序</th><th scope="col">系列文件夹</th><th scope="col">对应手机</th><th scope="col">本地系列根目录</th><th scope="col">操作</th></tr></thead>
+      <tbody>{data.series.map((series, index) => <tr key={series.id} data-series-position={index}
+        className={target === index ? "series-drop-target" : undefined}>
+        <td><div className="series-move">
+          <span className="series-grip" title="拖动调整顺序"
+            onPointerDown={event => {
+              if (saving || event.button !== 0 || !event.isPrimary) return
+              event.currentTarget.setPointerCapture(event.pointerId)
+            }}
+            onPointerMove={event => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+              const position = dropPosition(event.clientX, event.clientY)
+              setTarget(position === index ? null : position)
+            }}
+            onPointerUp={event => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+              const position = dropPosition(event.clientX, event.clientY)
+              if (position !== null) move(series.id, position)
+              setTarget(null)
+            }}
+            onLostPointerCapture={() => setTarget(null)}><GripVertical size={16} /></span>
+          <button className="icon-button" title="上移" aria-label={series.name + "上移"} disabled={saving || index === 0} onClick={() => move(series.id, index - 1)}><ChevronUp size={16} /></button>
+          <button className="icon-button" title="下移" aria-label={series.name + "下移"} disabled={saving || index === data.series.length - 1} onClick={() => move(series.id, index + 1)}><ChevronDown size={16} /></button>
+        </div></td>
         <td><button className="note-title series-name" onClick={() => notes(series.id)}><FolderOpen size={17} />{series.name}</button></td>
         <td><div className="account-cell"><span className="phone-number">{series.phoneId}</span>{data.phones.find(phone => phone.id === series.phoneId)?.account}</div></td>
         <td><span className="file-path">{series.path || "未配置"}</span></td>
         <td><div className="row-actions">
           <button className="icon-button" title="复制路径" aria-label={series.name + "复制路径"} disabled={!series.path} onClick={() => copy(series.path)}><Copy size={17} /></button>
-          <button className="icon-button" title="修改路径" aria-label={series.name + "修改路径"} onClick={() => edit(series)}><Pencil size={17} /></button>
+          <button className="icon-button" title="编辑系列" aria-label={series.name + "编辑系列"} disabled={saving} onClick={() => edit(series)}><Pencil size={17} /></button>
+          <button className="icon-button danger" title="删除系列" aria-label={series.name + "删除系列"} disabled={saving} onClick={() => remove(series)}><Trash2 size={17} /></button>
         </div></td>
       </tr>)}</tbody>
-    </table></div>
+    </table></div>}
   </section>
 }
 

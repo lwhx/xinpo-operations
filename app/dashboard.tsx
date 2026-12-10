@@ -25,6 +25,7 @@ const pages = [
 type Page = typeof pages[number]["id"]
 type Modal = { type: "note" | "release" | "delete"; note?: Note }
   | { type: "phone"; phone: Phone } | { type: "series"; series?: Series }
+  | { type: "deleteSeries"; series: Series }
   | { type: "import"; backup: Backup; name: string }
 
 const blank: Workspace = { phones: [], series: [], notes: [] }
@@ -160,11 +161,26 @@ export default function Page() {
         : message)
       await load(false)
     } catch (error) {
-      setFormError((error as Error).message)
+      if (payload.action === "reorderSeries") {
+        setNotification((error as Error).message)
+        await load(false)
+      } else {
+        setFormError((error as Error).message)
+      }
     } finally {
       mutationActive.current = false
       setSaving(false)
     }
+  }
+
+  function moveSeries(id: string, index: number) {
+    const previous = data.series.map(folder => folder.id)
+    const from = previous.indexOf(id)
+    if (from < 0 || from === index || index < 0 || index >= previous.length) return
+    const order = [...previous]
+    order.splice(from, 1)
+    order.splice(index, 0, id)
+    void submit({ action: "reorderSeries", previous, order }, "已保存系列顺序")
   }
 
   async function copy(path: string) {
@@ -283,11 +299,13 @@ export default function Page() {
           </section>}
           {page === "calendar" && <CalendarView data={data} cycles={cycles} today={today} edit={actions.edit} />}
           {page === "phones" && <PhonesView data={data} cycles={cycles} edit={phone => open({ type: "phone", phone })} notes={id => go("notes", { ...emptyFilters, phone: id })} />}
-          {page === "folders" && <SeriesView data={data} edit={series => open({ type: "series", series })} copy={copy} notes={id => go("notes", { ...emptyFilters, series: id })} />}
+          {page === "folders" && <SeriesView data={data} edit={series => open({ type: "series", series })}
+            remove={series => open({ type: "deleteSeries", series })} move={moveSeries} saving={saving}
+            copy={copy} notes={id => go("notes", { ...emptyFilters, series: id })} />}
           {page === "backup" && <div className="backup-grid">
             <section className="card backup-card"><span className="stat-icon jade"><Database size={22} /></span><h2>下载完整备份</h2><p>JSON 文件包含全部笔记、手机账号、系列路径和五平台状态。</p><button className="button secondary" disabled={!connected} onClick={exportBackup}><Download size={17} />下载 JSON 备份</button></section>
             <section className="card backup-card"><span className="stat-icon blue"><FileJson size={22} /></span><h2>导出发布明细</h2><p>下载 CSV 表格，在 Excel 中查看笔记与各平台实际发布日期。</p><button className="button secondary" disabled={!connected} onClick={() => { download("鑫泊庄园_发布明细_" + today + ".csv", recordsCsv(data), "text/csv;charset=utf-8"); setNotification("发布明细已导出") }}><Download size={17} />导出 CSV</button></section>
-            <section className="card backup-card"><span className="stat-icon amber"><Cloud size={22} /></span><h2>导入 JSON 备份</h2><p>添加缺失的系列和笔记。可选择更新已有账号与系列路径。</p><button className="button secondary" disabled={!connected} onClick={() => fileInput.current?.click()}><Upload size={17} />选择文件</button><input ref={fileInput} className="visually-hidden" type="file" accept=".json,application/json" tabIndex={-1} onChange={e => { void importFile(e.currentTarget.files?.[0]); e.currentTarget.value = "" }} /></section>
+            <section className="card backup-card"><span className="stat-icon amber"><Cloud size={22} /></span><h2>导入 JSON 备份</h2><p>添加缺失的系列和笔记。可选择恢复账号资料、系列设置与顺序。</p><button className="button secondary" disabled={!connected} onClick={() => fileInput.current?.click()}><Upload size={17} />选择文件</button><input ref={fileInput} className="visually-hidden" type="file" accept=".json,application/json" tabIndex={-1} onChange={e => { void importFile(e.currentTarget.files?.[0]); e.currentTarget.value = "" }} /></section>
           </div>}
         </>}
       </main>
@@ -297,12 +315,20 @@ export default function Page() {
     {modal?.type === "release" && <ReleaseForm note={modal.note} notes={data.notes} phones={data.phones} close={close} submit={submit} saving={saving} formError={formError} />}
     {modal?.type === "phone" && <PhoneSettingsForm phone={modal.phone} close={close} submit={submit} saving={saving} formError={formError} />}
     {modal?.type === "series" && <SeriesForm series={modal.series} phones={data.phones} close={close} submit={submit} saving={saving} formError={formError} />}
+    {modal?.type === "deleteSeries" && <Dialog title="删除系列"
+      description="关联笔记会解除系列关联，笔记内容和已知的本地路径会保留。" close={close} error={formError}>
+      <div className="dialog-body confirm-body"><strong>{modal.series.name}</strong></div>
+      <div className="dialog-actions">
+        <button className="button secondary" onClick={close} disabled={saving}>取消</button>
+        <button className="button destructive" disabled={saving} onClick={() => void submit({ action: "deleteSeries", id: modal.series.id }, "已删除系列")}><Trash2 size={17} />确认删除系列</button>
+      </div>
+    </Dialog>}
     {modal?.type === "delete" && modal.note && <Dialog title="删除笔记" description="删除后，相关平台发布记录也会移除，手机发布窗口将重新计算。" close={close} error={formError}>
       <div className="dialog-body confirm-body"><strong>{modal.note.folderName}</strong></div>
       <div className="dialog-actions"><button className="button secondary" onClick={close} disabled={saving}>取消</button><button className="button destructive" disabled={saving} onClick={() => void submit({ action: "deleteNote", id: modal.note!.id, revision: modal.note!.revision }, "已删除笔记")}><Trash2 size={17} />确认删除</button></div>
     </Dialog>}
     {modal?.type === "import" && <Dialog title="导入备份" description={modal.name} close={close} error={formError}>
-      <div className="dialog-body release-form"><p>备份内有 {modal.backup.series.length} 个系列和 {modal.backup.notes.length} 条笔记。已有笔记将跳过。</p><label className="inline-check"><input type="checkbox" checked={includeSettings} onChange={e => setIncludeSettings(e.target.checked)} />用备份更新已有的账号资料与系列路径</label></div>
+      <div className="dialog-body release-form"><p>备份内有 {modal.backup.series.length} 个系列和 {modal.backup.notes.length} 条笔记。已有笔记将跳过。</p><label className="inline-check"><input type="checkbox" checked={includeSettings} onChange={e => setIncludeSettings(e.target.checked)} />用备份恢复账号资料、系列设置与顺序</label></div>
       <div className="dialog-actions"><button className="button secondary" onClick={close} disabled={saving}>取消</button><button className="button primary" disabled={saving} onClick={() => void submit({ action: "import", backup: modal.backup, includeSettings }, "已导入备份")}><Upload size={17} />确认导入</button></div>
     </Dialog>}
     {notification && <div className="toast" role="status"><Check size={17} />{notification}<button className="icon-button" aria-label="关闭提示" onClick={() => setNotification("")}><X size={17} /></button></div>}

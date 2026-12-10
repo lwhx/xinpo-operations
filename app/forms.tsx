@@ -48,7 +48,8 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
   })
   const today = dayKey()
   const selectedPhone = data.phones.find(phone => phone.id === draft.phoneId)
-  const series = data.series.filter(folder => folder.phoneId === draft.phoneId)
+  const series = data.series.filter(folder => folder.phoneId === draft.phoneId ||
+    (folder.id === note?.seriesId && note.phoneId === draft.phoneId && folder.id === draft.seriesId))
   const change = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft(old => ({ ...old, [key]: value }))
   const changePublication = (key: Platform, patch: Partial<Publication>) =>
     setDraft(old => ({ ...old, publications: { ...old.publications, [key]: { ...old.publications[key], ...patch } } }))
@@ -71,12 +72,18 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
     }}>
       <div className="dialog-body">
         <div className="form-grid">
-          <label>手机编号 <span className="required">*</span><select value={draft.phoneId} required onChange={e => setDraft(old => ({ ...old, phoneId: e.target.value, seriesId: null }))}>
+          <label>手机编号 <span className="required">*</span><select value={draft.phoneId} required onChange={e => {
+            const phoneId = e.target.value
+            setDraft(old => ({
+              ...old, phoneId,
+              seriesId: series.some(folder => folder.id === old.seriesId && folder.phoneId === phoneId) ? old.seriesId : null,
+            }))
+          }}>
             <option value="">选择手机</option>{data.phones.map(phone => <option key={phone.id} value={phone.id}>{phone.id} · {phone.account} · {phone.positioning}</option>)}
           </select></label>
           <label>系列文件夹<select value={draft.seriesId ?? ""} onChange={e => change("seriesId", e.target.value || null)}>
             <option value="">{series.length ? "选择系列（可选）" : "无已配置的系列"}</option>
-            {series.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
+            {series.map(folder => <option key={folder.id} value={folder.id}>{folder.name}{folder.phoneId !== draft.phoneId ? "（当前归属 " + folder.phoneId + " 号）" : ""}</option>)}
           </select></label>
           {selectedPhone && <div className="field-hint full">内容定位 · {selectedPhone.positioning}</div>}
           <label className="full">笔记文件夹名称 <span className="required">*</span><input required maxLength={250} placeholder="例如 12-09-大黑牛床" value={draft.folderName} onChange={e => change("folderName", e.target.value)} /></label>
@@ -178,26 +185,25 @@ export function PhoneSettingsForm({ phone, close, submit, saving, formError }: S
 }
 
 export function SeriesForm({ phones, series, close, submit, saving, formError }: SettingsFormProps & { phones: Phone[]; series?: Series }) {
-  const [name, setName] = useState("")
-  const [phoneId, setPhoneId] = useState("")
+  const [name, setName] = useState(series?.name ?? "")
+  const [phoneId, setPhoneId] = useState(series?.phoneId ?? "")
   const [path, setPath] = useState(series?.path ?? "")
-  return <Dialog title={series ? "设置系列路径" : "新增系列"} description={series?.name} close={close} error={formError}>
+  return <Dialog title={series ? "编辑系列" : "新增系列"} close={close} error={formError}>
     <form onSubmit={event => {
       event.preventDefault()
-      if (series) void submit({ action: "saveSeries", series: { id: series.id, path } }, "已保存系列路径")
+      if (series) void submit({ action: "saveSeries", series: { id: series.id, name, phoneId, path } }, "已更新系列")
       else void submit({ action: "createSeries", series: { name, phoneId, path } }, "已新增系列")
     }}>
       <div className="dialog-body form-grid">
-        {!series && <>
-          <label>系列文件夹名称<input required maxLength={250} value={name} onChange={e => setName(e.target.value)} /></label>
-          <label>对应手机<select required value={phoneId} onChange={e => setPhoneId(e.target.value)}>
-            <option value="">选择手机</option>
-            {phones.map(phone => <option key={phone.id} value={phone.id}>{phone.id} · {phone.account} · {phone.positioning}</option>)}
-          </select></label>
-        </>}
+        <label>系列文件夹名称<input required maxLength={250} value={name} onChange={e => setName(e.target.value)} /></label>
+        <label>对应手机<select required value={phoneId} onChange={e => setPhoneId(e.target.value)}>
+          <option value="">选择手机</option>
+          {phones.map(phone => <option key={phone.id} value={phone.id}>{phone.id} · {phone.account} · {phone.positioning}</option>)}
+        </select></label>
+        {series && series.phoneId !== phoneId && <p className="field-hint full">该手机可在新增笔记时选择此系列。需要转移历史笔记时，请在笔记记录里单独修改。</p>}
         <label className="full">本地系列根目录<input maxLength={1800} value={path} onChange={e => setPath(e.target.value)} placeholder={series ? undefined : "粘贴 Windows 完整目录路径（可选）"} /><span className="field-hint">用于自动拼接笔记的本地文件夹路径。</span></label>
       </div>
-      <Actions close={close} saving={saving} text={series ? "保存路径" : "保存系列"} icon={<FolderOpen size={16} />} />
+      <Actions close={close} saving={saving} text={series ? "保存修改" : "保存系列"} icon={<FolderOpen size={16} />} />
     </form>
   </Dialog>
 }
