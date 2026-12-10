@@ -5,6 +5,7 @@ import {
   Copy, FileText, FolderOpen, GripVertical, Layers3, Pencil, Phone, Send, Smartphone, Trash2,
 } from "lucide-react"
 import { useState, type ReactNode } from "react"
+import DailyTaskBoard from "./daily-task-board"
 import {
   cycleLabels, folderPath, isPending, lastRelease, materialStages, platforms, publicationStages, shiftDay,
   type Cycle, type Note, type Phone as PhoneRecord, type Series, type Workspace,
@@ -62,50 +63,19 @@ export function NotesTable({ notes, data, actions, condensed = false }: { notes:
   </table></div>
 }
 
-export function Dashboard({ data, cycles, today, actions, openPhone, goNotes, goPending, goCalendar }: {
+export function Dashboard({ data, cycles, today, actions, openPhone, goNotes, goPending, goCalendar, createNote, goPhonePending }: {
   data: Workspace; cycles: Cycle[]; today: string; actions: NoteActions
   openPhone: (id: string) => void; goNotes: () => void; goPending: () => void; goCalendar: () => void
+  createNote: (id: string) => void; goPhonePending: (id: string) => void
 }) {
   const pending = data.notes.filter(isPending)
-  const due = cycles.filter(cycle => cycle.status === "due" || cycle.status === "overdue").length
-  const todays = data.notes.filter(note => Object.values(note.publications).some(pub => pub.status === "published" && pub.date === today)).length
-  const stats = [
-    { name: "手机与账号", value: data.phones.length, hint: "按手机编号管理", icon: Smartphone, color: "jade", click: () => openPhone("") },
-    { name: "待发布素材", value: pending.length, hint: "含待核实的记录", icon: Layers3, color: "blue", click: goPending },
-    { name: "可安排发布", value: due, hint: "含发布窗口已超期", icon: CalendarClock, color: "amber", click: goCalendar },
-    { name: "今日已发布", value: todays, hint: "按笔记去重统计", icon: CheckCircle2, color: "violet", click: goCalendar },
-  ]
-  const score = { due: 0, overdue: 1, waiting: 2, unrecorded: 3 }
-  const ordered = [...cycles].sort((a, b) => score[a.status] - score[b.status] || a.phoneId.localeCompare(b.phoneId))
   return <>
-    <div className="stats">{stats.map(({ name, value, hint, icon: Icon, color, click }) =>
-      <button className="stat" key={name} onClick={click}>
-        <div className="stat-top"><span>{name}</span><span className={"stat-icon " + color}><Icon size={19} strokeWidth={1.8} /></span></div>
-        <strong>{value}</strong><small>{hint}</small>
-      </button>
-    )}</div>
-
-    <div className="dashboard-grid">
-      <section className="card cycle-card">
-        <header className="card-head">
-          <div><h2>手机发布节奏</h2><p>从上次实际发布起算，第 3–4 天进入发布窗口</p></div>
-          <button className="soft-button" onClick={() => openPhone("")}>全部 {data.phones.length} 台<ChevronRight size={15} /></button>
-        </header>
-        <div className="table-scroll">
-          <table className="cycle-table">
-            <thead><tr><th scope="col">手机 / 账号</th><th scope="col">上次实际发布</th><th scope="col">建议发布窗口</th><th scope="col">周期状态</th></tr></thead>
-            <tbody>{ordered.slice(0, 7).map(cycle => {
-              const phone = data.phones.find(item => item.id === cycle.phoneId)
-              return <tr key={cycle.phoneId}>
-                <td><button className="phone-cell" onClick={() => openPhone(cycle.phoneId)}><span className="phone-number">{cycle.phoneId}</span><span><strong>{phone?.account}</strong><small>{phone?.positioning}</small></span></button></td>
-                <td className="record-date">{cycle.last ?? "—"}</td><td className="record-date">{windowLabel(cycle)}</td><td><CycleBadge cycle={cycle} /></td>
-              </tr>
-            })}</tbody>
-          </table>
-        </div>
-      </section>
-
-      <section className="card queue-card">
+    <DailyTaskBoard data={data} cycles={cycles} today={today} openPhone={openPhone}
+      createNote={createNote} goPhonePending={goPhonePending} editNote={actions.edit} releaseNote={actions.release} copy={actions.copy}/>
+    <section className="card daily-queue">
+      <header className="card-head"><div><h2>发布日历</h2><p>查看实际发布及建议发布日期</p></div><button className="soft-button" onClick={goCalendar}>查看日历<ChevronRight size={15}/></button></header>
+    </section>
+    <section className="card queue-card daily-queue">
         <header className="card-head"><div><h2>待发布素材</h2><p>按生成日期排列</p></div><button className="soft-button" onClick={goPending}>查看全部<ChevronRight size={15} /></button></header>
         {pending.length ? <div className="queue-list">{pending.slice(0, 4).map(note =>
           <article className="queue-item" key={note.id}>
@@ -118,7 +88,6 @@ export function Dashboard({ data, cycles, today, actions, openPhone, goNotes, go
           </article>
         )}</div> : <Empty>暂无待发布素材</Empty>}
       </section>
-    </div>
     <section className="card recent-card">
       <header className="card-head"><div><h2>近期笔记</h2><p>按图文生成日期排列</p></div><button className="soft-button" onClick={goNotes}>全部笔记<ChevronRight size={15} /></button></header>
       <NotesTable notes={data.notes.slice(0, 5)} data={data} actions={actions} condensed />

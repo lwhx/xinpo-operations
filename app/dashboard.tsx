@@ -14,7 +14,7 @@ import { Dialog, NoteForm, PhoneSettingsForm, ReleaseForm, SeriesForm, type Subm
 import { CalendarView, Dashboard, NotesTable, PhonesView, SeriesView } from "./views"
 
 const pages = [
-  { id: "overview", label: "运营总览", icon: LayoutDashboard, title: "运营总览", description: "查看各台手机的发布节奏，安排待发布的笔记素材。" },
+  { id: "overview", label: "运营总览", icon: LayoutDashboard, title: "运营总览", description: "今日发布、制作、待核实与补发任务，一次查看全部手机。" },
   { id: "notes", label: "笔记记录", icon: NotebookPen, title: "笔记记录", description: "从图文生成到五平台发布，查看和补录每条笔记的记录。" },
   { id: "pending", label: "待发布素材", icon: Layers3, title: "待发布素材", description: "整理制作中、素材就绪及发布状态待核实的笔记。" },
   { id: "calendar", label: "发布日历", icon: CalendarDays, title: "发布日历", description: "按日期查看实际发布、建议发布窗口和图文生成记录。" },
@@ -23,7 +23,7 @@ const pages = [
   { id: "backup", label: "数据备份", icon: Database, title: "数据备份", description: "下载完整备份、导出发布明细，或恢复已有记录。" },
 ] as const
 type Page = typeof pages[number]["id"]
-type Modal = { type: "note" | "release" | "delete"; note?: Note }
+type Modal = { type: "note" | "release" | "delete"; note?: Note; initialPhone?: string }
   | { type: "phone"; phone: Phone } | { type: "series"; series?: Series }
   | { type: "deleteSeries"; series: Series }
   | { type: "import"; backup: Backup; name: string }
@@ -284,7 +284,9 @@ export default function Page() {
         {data.phones.length > 0 && <>
           {page === "overview" && <Dashboard data={data} cycles={cycles} today={today} actions={actions}
             openPhone={id => id ? go("notes", { ...emptyFilters, phone: id }) : go("phones")}
-            goNotes={() => go("notes")} goPending={() => go("pending")} goCalendar={() => go("calendar")} />}
+            goNotes={() => go("notes")} goPending={() => go("pending")} goCalendar={() => go("calendar")}
+            createNote={id => open({ type: "note", initialPhone: id })}
+            goPhonePending={id => go("pending", { ...emptyFilters, phone: id })} />}
           {(page === "notes" || page === "pending") && <section className="card records-card">
             <div className="filter-bar">
               <label className="search-field"><Search size={18} /><input aria-label="搜索笔记" placeholder="搜索文件夹、产品、账号或路径" value={filters.keyword} onChange={e => setFilters({ ...filters, keyword: e.target.value })} /></label>
@@ -311,7 +313,7 @@ export default function Page() {
       </main>
     </div>
 
-    {modal?.type === "note" && <NoteForm note={modal.note} data={data} initialPhone={filters.phone} close={close} submit={submit} saving={saving} formError={formError} />}
+    {modal?.type === "note" && <NoteForm note={modal.note} data={data} initialPhone={modal.initialPhone ?? filters.phone} close={close} submit={submit} saving={saving} formError={formError} />}
     {modal?.type === "release" && <ReleaseForm note={modal.note} notes={data.notes} phones={data.phones} close={close} submit={submit} saving={saving} formError={formError} />}
     {modal?.type === "phone" && <PhoneSettingsForm phone={modal.phone} close={close} submit={submit} saving={saving} formError={formError} />}
     {modal?.type === "series" && <SeriesForm series={modal.series} phones={data.phones} close={close} submit={submit} saving={saving} formError={formError} />}
