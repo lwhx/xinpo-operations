@@ -39,14 +39,36 @@ function Actions({ close, saving, text = "保存", icon = <Save size={16} /> }: 
   </footer>
 }
 
+function defaultNoteSeries(series: Series[], phoneId: string) {
+  const matches = series.filter(folder => folder.phoneId === phoneId)
+  return matches.length === 1 ? matches[0].id : null
+}
+
+function defaultGeneratedDate(note: Note | undefined, today: string) {
+  if (note?.generatedDate) return note.generatedDate
+  const publishedBeforeToday = note && Object.values(note.publications).some(
+    publication => publication.status === "published" && publication.date && publication.date < today,
+  )
+  return publishedBeforeToday ? null : today
+}
+
 export function NoteForm({ note, data, initialPhone, close, submit, saving, formError }: {
   note?: Note; data: Workspace; initialPhone?: string; close: () => void; submit: Submit; saving: boolean; formError: string
 }) {
-  const [draft, setDraft] = useState<Draft>(() => note ?? {
-    phoneId: initialPhone ?? "", seriesId: null, folderName: "", product: "", model: "",
-    generatedDate: null, folderPath: "", materialStage: "ready", remarks: "", publications: newPublications(),
-  })
   const today = dayKey()
+  const [draft, setDraft] = useState<Draft>(() => {
+    const phoneId = note?.phoneId ?? initialPhone ?? ""
+    const existing = note ?? {
+      folderName: "", product: "", model: "", folderPath: "",
+      materialStage: "ready", remarks: "", publications: newPublications(),
+    }
+    return {
+      ...existing,
+      phoneId,
+      seriesId: note?.seriesId ?? defaultNoteSeries(data.series, phoneId),
+      generatedDate: defaultGeneratedDate(note, today),
+    }
+  })
   const selectedPhone = data.phones.find(phone => phone.id === draft.phoneId)
   const series = data.series.filter(folder => folder.phoneId === draft.phoneId ||
     (folder.id === note?.seriesId && note.phoneId === draft.phoneId && folder.id === draft.seriesId))
@@ -65,7 +87,7 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
     }
   }
 
-  return <Dialog title={note ? "编辑笔记" : "新增笔记"} description="生成日期可从文件夹名提取。每个平台的实际发布日期单独登记。" close={close} error={formError}>
+  return <Dialog title={note ? "编辑笔记" : "新增笔记"} description="生成日期可手动修改或从文件夹名提取。每个平台的实际发布日期单独登记。" close={close} error={formError}>
     <form onSubmit={event => {
       event.preventDefault()
       void submit({ action: "saveNote", note: note ? { ...draft, id: note.id, revision: note.revision } : draft }, note ? "已更新笔记" : "已新增笔记")
@@ -74,10 +96,13 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
         <div className="form-grid">
           <label>手机编号 <span className="required">*</span><select value={draft.phoneId} required onChange={e => {
             const phoneId = e.target.value
-            setDraft(old => ({
-              ...old, phoneId,
-              seriesId: series.some(folder => folder.id === old.seriesId && folder.phoneId === phoneId) ? old.seriesId : null,
-            }))
+            setDraft(old => {
+              const sameSeries = data.series.some(folder => folder.id === old.seriesId && folder.phoneId === phoneId)
+              return {
+                ...old, phoneId,
+                seriesId: sameSeries ? old.seriesId : defaultNoteSeries(data.series, phoneId),
+              }
+            })
           }}>
             <option value="">选择手机</option>{data.phones.map(phone => <option key={phone.id} value={phone.id}>{phone.id} · {phone.account} · {phone.positioning}</option>)}
           </select></label>
