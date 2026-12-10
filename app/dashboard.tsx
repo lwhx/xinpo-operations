@@ -10,7 +10,7 @@ import {
   dayKey, folderPath, isPending, lastRelease, materialStages, platforms, publicationStages, publishCycles,
   type Backup, type Note, type Phone, type Series, type Workspace,
 } from "../lib/workspace"
-import { Dialog, NoteForm, ReleaseForm, SettingsForm, type Submit } from "./forms"
+import { Dialog, NoteForm, PhoneSettingsForm, ReleaseForm, SeriesForm, type Submit } from "./forms"
 import { CalendarView, Dashboard, NotesTable, PhonesView, SeriesView } from "./views"
 
 const pages = [
@@ -19,12 +19,12 @@ const pages = [
   { id: "pending", label: "待发布素材", icon: Layers3, title: "待发布素材", description: "整理制作中、素材就绪及发布状态待核实的笔记。" },
   { id: "calendar", label: "发布日历", icon: CalendarDays, title: "发布日历", description: "按日期查看实际发布、建议发布窗口和图文生成记录。" },
   { id: "phones", label: "手机与账号", icon: Smartphone, title: "手机与账号", description: "管理 13 台手机、账号、内容定位和各自的发布窗口。" },
-  { id: "folders", label: "系列文件夹", icon: FolderOpen, title: "系列文件夹", description: "维护 11 个系列和它们在本地的目录路径。" },
+  { id: "folders", label: "系列文件夹", icon: FolderOpen, title: "系列文件夹", description: "按手机管理系列文件夹和本地目录路径。" },
   { id: "backup", label: "数据备份", icon: Database, title: "数据备份", description: "下载完整备份、导出发布明细，或恢复已有记录。" },
 ] as const
 type Page = typeof pages[number]["id"]
 type Modal = { type: "note" | "release" | "delete"; note?: Note }
-  | { type: "phone"; phone: Phone } | { type: "series"; series: Series }
+  | { type: "phone"; phone: Phone } | { type: "series"; series?: Series }
   | { type: "import"; backup: Backup; name: string }
 
 const blank: Workspace = { phones: [], series: [], notes: [] }
@@ -153,9 +153,11 @@ export default function Page() {
     setSaving(true)
     setFormError("")
     try {
-      const result = await api<{ added?: number; skipped?: number }>(payload)
+      const result = await api<{ added?: number; skipped?: number; seriesAdded?: number }>(payload)
       setModal(null)
-      setNotification(payload.action === "import" ? `导入完成。新增 ${result.added} 条，跳过 ${result.skipped} 条已有笔记。` : message)
+      setNotification(payload.action === "import"
+        ? `已导入 ${result.seriesAdded} 个系列和 ${result.added} 条笔记，跳过 ${result.skipped} 条已有笔记。`
+        : message)
       await load(false)
     } catch (error) {
       setFormError((error as Error).message)
@@ -253,10 +255,12 @@ export default function Page() {
 
       <main className="main-content">
         <div className="page-head"><div><h1>{active.title}</h1><p>{active.description}</p></div>
-          <div className="page-actions">
+          <div className="page-actions">{page === "folders" ?
+            <button className="button primary" disabled={!connected} onClick={() => open({ type: "series" })}><Plus size={19} />新增系列</button>
+            : <>
             <button className="button secondary" disabled={!connected || !data.notes.length} onClick={() => open({ type: "release" })}><Send size={17} />登记发布</button>
             <button className="button primary" disabled={!connected} onClick={() => open({ type: "note" })}><Plus size={19} />新增笔记</button>
-          </div>
+          </>}</div>
         </div>
 
         {connectionError && <div className="error-banner" role="alert"><span>{connectionError}</span><button className="button secondary" onClick={() => void load()}>重试连接</button></div>}
@@ -283,7 +287,7 @@ export default function Page() {
           {page === "backup" && <div className="backup-grid">
             <section className="card backup-card"><span className="stat-icon jade"><Database size={22} /></span><h2>下载完整备份</h2><p>JSON 文件包含全部笔记、手机账号、系列路径和五平台状态。</p><button className="button secondary" disabled={!connected} onClick={exportBackup}><Download size={17} />下载 JSON 备份</button></section>
             <section className="card backup-card"><span className="stat-icon blue"><FileJson size={22} /></span><h2>导出发布明细</h2><p>下载 CSV 表格，在 Excel 中查看笔记与各平台实际发布日期。</p><button className="button secondary" disabled={!connected} onClick={() => { download("鑫泊庄园_发布明细_" + today + ".csv", recordsCsv(data), "text/csv;charset=utf-8"); setNotification("发布明细已导出") }}><Download size={17} />导出 CSV</button></section>
-            <section className="card backup-card"><span className="stat-icon amber"><Cloud size={22} /></span><h2>导入 JSON 备份</h2><p>添加缺失的笔记，跳过已有编号。可选择恢复账号与系列路径。</p><button className="button secondary" disabled={!connected} onClick={() => fileInput.current?.click()}><Upload size={17} />选择文件</button><input ref={fileInput} className="visually-hidden" type="file" accept=".json,application/json" tabIndex={-1} onChange={e => { void importFile(e.currentTarget.files?.[0]); e.currentTarget.value = "" }} /></section>
+            <section className="card backup-card"><span className="stat-icon amber"><Cloud size={22} /></span><h2>导入 JSON 备份</h2><p>添加缺失的系列和笔记。可选择更新已有账号与系列路径。</p><button className="button secondary" disabled={!connected} onClick={() => fileInput.current?.click()}><Upload size={17} />选择文件</button><input ref={fileInput} className="visually-hidden" type="file" accept=".json,application/json" tabIndex={-1} onChange={e => { void importFile(e.currentTarget.files?.[0]); e.currentTarget.value = "" }} /></section>
           </div>}
         </>}
       </main>
@@ -291,14 +295,14 @@ export default function Page() {
 
     {modal?.type === "note" && <NoteForm note={modal.note} data={data} initialPhone={filters.phone} close={close} submit={submit} saving={saving} formError={formError} />}
     {modal?.type === "release" && <ReleaseForm note={modal.note} notes={data.notes} phones={data.phones} close={close} submit={submit} saving={saving} formError={formError} />}
-    {modal?.type === "phone" && <SettingsForm phone={modal.phone} close={close} submit={submit} saving={saving} formError={formError} />}
-    {modal?.type === "series" && <SettingsForm series={modal.series} close={close} submit={submit} saving={saving} formError={formError} />}
+    {modal?.type === "phone" && <PhoneSettingsForm phone={modal.phone} close={close} submit={submit} saving={saving} formError={formError} />}
+    {modal?.type === "series" && <SeriesForm series={modal.series} phones={data.phones} close={close} submit={submit} saving={saving} formError={formError} />}
     {modal?.type === "delete" && modal.note && <Dialog title="删除笔记" description="删除后，相关平台发布记录也会移除，手机发布窗口将重新计算。" close={close} error={formError}>
       <div className="dialog-body confirm-body"><strong>{modal.note.folderName}</strong></div>
       <div className="dialog-actions"><button className="button secondary" onClick={close} disabled={saving}>取消</button><button className="button destructive" disabled={saving} onClick={() => void submit({ action: "deleteNote", id: modal.note!.id, revision: modal.note!.revision }, "已删除笔记")}><Trash2 size={17} />确认删除</button></div>
     </Dialog>}
     {modal?.type === "import" && <Dialog title="导入备份" description={modal.name} close={close} error={formError}>
-      <div className="dialog-body release-form"><p>备份内有 {modal.backup.notes.length} 条笔记。已有编号将跳过。</p><label className="inline-check"><input type="checkbox" checked={includeSettings} onChange={e => setIncludeSettings(e.target.checked)} />用备份中的账号资料与系列路径更新当前设置</label></div>
+      <div className="dialog-body release-form"><p>备份内有 {modal.backup.series.length} 个系列和 {modal.backup.notes.length} 条笔记。已有笔记将跳过。</p><label className="inline-check"><input type="checkbox" checked={includeSettings} onChange={e => setIncludeSettings(e.target.checked)} />用备份更新已有的账号资料与系列路径</label></div>
       <div className="dialog-actions"><button className="button secondary" onClick={close} disabled={saving}>取消</button><button className="button primary" disabled={saving} onClick={() => void submit({ action: "import", backup: modal.backup, includeSettings }, "已导入备份")}><Upload size={17} />确认导入</button></div>
     </Dialog>}
     {notification && <div className="toast" role="status"><Check size={17} />{notification}<button className="icon-button" aria-label="关闭提示" onClick={() => setNotification("")}><X size={17} /></button></div>}

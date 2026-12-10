@@ -57,7 +57,7 @@ async function seed(db: D1Database) {
 export async function readWorkspace(db: D1Database): Promise<Workspace> {
   const [phones, series, notes] = await db.batch<Phone | Series | NoteRow>([
     db.prepare("SELECT id, account, positioning, phone_number AS phoneNumber FROM phone_accounts ORDER BY id"),
-    db.prepare("SELECT id, phone_id AS phoneId, name, path FROM series_folders ORDER BY id"),
+    db.prepare("SELECT id, phone_id AS phoneId, name, path FROM series_folders ORDER BY phone_id, name COLLATE NOCASE, id"),
     db.prepare(`SELECT ${dataColumns} FROM notes ORDER BY COALESCE(generated_date, '') DESC, created_at DESC, id DESC`),
   ])
   return {
@@ -93,8 +93,8 @@ function phoneId(value: unknown) {
 }
 
 function seriesId(value: unknown) {
-  const id = field(value, "系列编号", 2, true)
-  if (!initialSeries.some(series => series.id === id)) throw new ApiError("系列不存在。")
+  const id = field(value, "系列编号", 80, true)
+  if (!/^[\w-]+$/.test(id)) throw new ApiError("系列编号无效。")
   return id
 }
 
@@ -113,9 +113,6 @@ function parseNote(value: unknown): Draft {
   const item = object(value)
   const phone = phoneId(item.phoneId)
   const series = item.seriesId ? seriesId(item.seriesId) : null
-  if (series && initialSeries.find(folder => folder.id === series)?.phoneId !== phone) {
-    throw new ApiError("请选择属于这台手机的系列。")
-  }
   const folderName = field(item.folderName, "笔记文件夹名称", 250, true)
   if (/^[.]{1,2}$|[\\/]/.test(folderName)) throw new ApiError("请填写单独的文件夹名称，并将完整路径放在路径字段。")
   const stage = field(item.materialStage, "素材状态", 20, true)
@@ -158,15 +155,31 @@ function updatePhone(db: D1Database, phone: Phone) {
     .bind(phone.account, phone.positioning, phone.phoneNumber, phone.id)
 }
 
-function updateSeries(db: D1Database, value: unknown) {
+function parseSeries(value: unknown): Omit<Series, "id"> {
   const item = object(value)
+  const name = field(item.name, "系列文件夹名称", 250, true)
+  if (/^[.]{1,2}$|[\\/:*?"<>|]/.test(name)) throw new ApiError("请输入有效的系列文件夹名称。")
+  return { name, phoneId: phoneId(item.phoneId), path: field(item.path, "系列根目录", 1800) }
+}
+
+function updateSeriesPath(db: D1Database, id: string, path: string) {
   return db.prepare("UPDATE series_folders SET path = ? WHERE id = ?")
-    .bind(field(item.path, "系列根目录", 1800), seriesId(item.id))
+    .bind(path, id)
+}
+
+function checkSeriesOwner(phoneId: string, owner: string | undefined) {
+  if (!owner) throw new ApiError("系列不存在，请刷新后重新选择。")
+  if (owner !== phoneId) throw new ApiError("请选择属于这台手机的系列。")
 }
 
 async function saveNote(db: D1Database, payload: Json) {
   const raw = object(payload.note)
   const note = parseNote(raw)
+  if (note.seriesId) {
+    const owner = await db.prepare("SELECT phone_id FROM series_folders WHERE id = ?")
+      .bind(note.seriesId).first<string>("phone_id")
+    checkSeriesOwner(note.phoneId, owner ?? undefined)
+  }
   const now = new Date().toISOString()
   const values = noteFields(note)
   if (!raw.id) {
@@ -197,7 +210,28 @@ async function importBackup(db: D1Database, payload: Json) {
   if (backup.format !== "xinpo-content-ops" || backup.version !== 1) throw new ApiError("请选择本系统导出的 JSON 备份。")
   const notes = array(backup.notes, 5000)
   const phones = array(backup.phones, 13)
-  const series = array(backup.series, 11)
+  const series = array(backup.series, 5000)
+  const { results: existingSeries } = await db.prepare("SELECT id, phone_id AS phoneId FROM series_folders")
+    .all<Pick<Series, "id" | "phoneId">>()
+  const owners = new Map(existingSeries.map(folder => [folder.id, folder.phoneId]))
+  const backupSeriesIds = new Set<string>()
+  const newSeries: D1PreparedStatement[] = []
+  const seriesUpdates: D1PreparedStatement[] = []
+  for (const value of series) {
+    const item = object(value)
+    const id = seriesId(item.id)
+    const folder = parseSeries(item)
+    if (backupSeriesIds.has(id)) throw new ApiError("备份中存在重复的系列编号。")
+    backupSeriesIds.add(id)
+    if (owners.has(id)) {
+      checkSeriesOwner(folder.phoneId, owners.get(id))
+      if (payload.includeSettings === true) seriesUpdates.push(updateSeriesPath(db, id, folder.path))
+    } else {
+      owners.set(id, folder.phoneId)
+      newSeries.push(db.prepare("INSERT INTO series_folders (id, phone_id, name, path) VALUES (?, ?, ?, ?)")
+        .bind(id, folder.phoneId, folder.name, folder.path))
+    }
+  }
   const now = new Date().toISOString()
   const ids = new Set<string>()
   const inserts = notes.map(value => {
@@ -206,17 +240,17 @@ async function importBackup(db: D1Database, payload: Json) {
     if (ids.has(id)) throw new ApiError("备份中存在重复的笔记编号。")
     ids.add(id)
     const note = parseNote(item)
+    if (note.seriesId) checkSeriesOwner(note.phoneId, owners.get(note.seriesId))
     const time = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(value) && Number.isFinite(Date.parse(value)) ? value : now
     return db.prepare(`INSERT INTO notes (${columns}) VALUES (${placeholders}) ON CONFLICT(id) DO NOTHING`)
       .bind(id, ...noteFields(note), time(item.createdAt), time(item.updatedAt))
   })
-  const settings = payload.includeSettings === true
-    ? [...phones.map(value => updatePhone(db, parsePhone(value))), ...series.map(value => updateSeries(db, value))]
-    : []
-  const batch = [...inserts, ...settings]
+  const settings = payload.includeSettings === true ? phones.map(value => updatePhone(db, parsePhone(value))) : []
+  const batch = [...newSeries, ...inserts, ...settings, ...seriesUpdates]
   const result = batch.length ? await db.batch(batch) : []
-  const added = result.slice(0, inserts.length).reduce((count, row) => count + (row.meta.changes ?? 0), 0)
-  return { added, skipped: notes.length - added, settings: settings.length }
+  const added = result.slice(newSeries.length, newSeries.length + inserts.length)
+    .reduce((count, row) => count + (row.meta.changes ?? 0), 0)
+  return { added, skipped: notes.length - added, seriesAdded: newSeries.length }
 }
 
 export async function mutate(db: D1Database, payload: Json) {
@@ -232,9 +266,22 @@ export async function mutate(db: D1Database, payload: Json) {
     case "savePhone":
       await updatePhone(db, parsePhone(payload.phone)).run()
       return {}
-    case "saveSeries":
-      await updateSeries(db, payload.series).run()
+    case "createSeries": {
+      const series = parseSeries(payload.series)
+      const id = crypto.randomUUID()
+      const result = await db.prepare(
+        "INSERT INTO series_folders (id, phone_id, name, path) SELECT ?, ?, ?, ? " +
+        "WHERE NOT EXISTS (SELECT 1 FROM series_folders WHERE phone_id = ? AND name = ? COLLATE NOCASE)"
+      ).bind(id, series.phoneId, series.name, series.path, series.phoneId, series.name).run()
+      if (!result.meta.changes) throw new ApiError("这台手机已关联同名系列。", 409)
+      return { id }
+    }
+    case "saveSeries": {
+      const item = object(payload.series)
+      const result = await updateSeriesPath(db, seriesId(item.id), field(item.path, "系列根目录", 1800)).run()
+      if (!result.meta.changes) throw new ApiError("系列不存在，请刷新后重试。", 404)
       return {}
+    }
     case "import":
       return importBackup(db, payload)
     default:

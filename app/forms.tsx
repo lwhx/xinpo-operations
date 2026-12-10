@@ -158,24 +158,46 @@ export function ReleaseForm({ note, notes, phones, close, submit, saving, formEr
   </Dialog>
 }
 
-export function SettingsForm({ phone, series, close, submit, saving, formError }: {
-  phone?: Phone; series?: Series; close: () => void; submit: Submit; saving: boolean; formError: string
-}) {
-  const [value, setValue] = useState({ account: phone?.account ?? "", positioning: phone?.positioning ?? "", phoneNumber: phone?.phoneNumber ?? "", path: series?.path ?? "" })
-  return <Dialog title={phone ? `编辑 ${phone.id} 号手机` : "设置系列路径"} description={series?.name} close={close} error={formError}>
+type SettingsFormProps = { close: () => void; submit: Submit; saving: boolean; formError: string }
+
+export function PhoneSettingsForm({ phone, close, submit, saving, formError }: SettingsFormProps & { phone: Phone }) {
+  const [value, setValue] = useState(phone)
+  return <Dialog title={`编辑 ${phone.id} 号手机`} close={close} error={formError}>
     <form onSubmit={event => {
       event.preventDefault()
-      const payload = phone ? { action: "savePhone", phone: { id: phone.id, ...value } } : { action: "saveSeries", series: { id: series?.id, path: value.path } }
-      void submit(payload, phone ? "已保存手机资料" : "已保存系列路径")
+      void submit({ action: "savePhone", phone: value }, "已保存手机资料")
     }}>
       <div className="dialog-body form-grid">
-        {phone ? <>
-          <label>账号名称<input required maxLength={100} value={value.account} onChange={e => setValue({ ...value, account: e.target.value })} /></label>
-          <label>内容定位<input required maxLength={200} value={value.positioning} onChange={e => setValue({ ...value, positioning: e.target.value })} /></label>
-          <label className="full">手机号<input type="tel" maxLength={40} value={value.phoneNumber} onChange={e => setValue({ ...value, phoneNumber: e.target.value })} /></label>
-        </> : <label className="full">本地系列根目录<input maxLength={1800} value={value.path} onChange={e => setValue({ ...value, path: e.target.value })} /><span className="field-hint">仅对未单独填写路径的笔记自动拼接。</span></label>}
+        <label>账号名称<input required maxLength={100} value={value.account} onChange={e => setValue({ ...value, account: e.target.value })} /></label>
+        <label>内容定位<input required maxLength={200} value={value.positioning} onChange={e => setValue({ ...value, positioning: e.target.value })} /></label>
+        <label className="full">手机号<input type="tel" maxLength={40} value={value.phoneNumber} onChange={e => setValue({ ...value, phoneNumber: e.target.value })} /></label>
       </div>
-      <Actions close={close} saving={saving} icon={phone ? <Save size={16} /> : <FolderOpen size={16} />} />
+      <Actions close={close} saving={saving} />
+    </form>
+  </Dialog>
+}
+
+export function SeriesForm({ phones, series, close, submit, saving, formError }: SettingsFormProps & { phones: Phone[]; series?: Series }) {
+  const [name, setName] = useState("")
+  const [phoneId, setPhoneId] = useState("")
+  const [path, setPath] = useState(series?.path ?? "")
+  return <Dialog title={series ? "设置系列路径" : "新增系列"} description={series?.name} close={close} error={formError}>
+    <form onSubmit={event => {
+      event.preventDefault()
+      if (series) void submit({ action: "saveSeries", series: { id: series.id, path } }, "已保存系列路径")
+      else void submit({ action: "createSeries", series: { name, phoneId, path } }, "已新增系列")
+    }}>
+      <div className="dialog-body form-grid">
+        {!series && <>
+          <label>系列文件夹名称<input required maxLength={250} value={name} onChange={e => setName(e.target.value)} /></label>
+          <label>对应手机<select required value={phoneId} onChange={e => setPhoneId(e.target.value)}>
+            <option value="">选择手机</option>
+            {phones.map(phone => <option key={phone.id} value={phone.id}>{phone.id} · {phone.account} · {phone.positioning}</option>)}
+          </select></label>
+        </>}
+        <label className="full">本地系列根目录<input maxLength={1800} value={path} onChange={e => setPath(e.target.value)} placeholder={series ? undefined : "粘贴 Windows 完整目录路径（可选）"} /><span className="field-hint">用于自动拼接笔记的本地文件夹路径。</span></label>
+      </div>
+      <Actions close={close} saving={saving} text={series ? "保存路径" : "保存系列"} icon={<FolderOpen size={16} />} />
     </form>
   </Dialog>
 }
