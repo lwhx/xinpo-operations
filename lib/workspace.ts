@@ -15,10 +15,21 @@ export const publicationStages = {
 } as const
 export const materialStages = { preparing: "制作中", ready: "素材就绪", archived: "已归档" } as const
 
+export const DEFAULT_PUBLISH_INTERVAL = 3
+export const MIN_PUBLISH_INTERVAL = 1
+export const MAX_PUBLISH_INTERVAL = 60
+
 export type Publication = { status: keyof typeof publicationStages; date: string | null }
 export type Publications = Record<Platform, Publication>
-export type Phone = { id: string; account: string; positioning: string; phoneNumber: string }
+export type Phone = {
+  id: string
+  account: string
+  positioning: string
+  phoneNumber: string
+  intervalDays: number | null
+}
 export type Series = { id: string; phoneId: string; name: string; path: string }
+export type Settings = { defaultIntervalDays: number }
 export type Draft = {
   phoneId: string
   seriesId: string | null
@@ -32,16 +43,22 @@ export type Draft = {
   publications: Publications
 }
 export type Note = Draft & { id: string; createdAt: string; updatedAt: string; revision: number }
-export type Workspace = { phones: Phone[]; series: Series[]; notes: Note[] }
-export type Backup = Workspace & { format: "xinpo-content-ops"; version: 1; exportedAt: string }
+export type Workspace = { phones: Phone[]; series: Series[]; notes: Note[]; settings: Settings }
+export type Backup = Omit<Workspace, "settings"> & {
+  settings?: Settings
+  format: "xinpo-content-ops"
+  version: 1
+  exportedAt: string
+}
 
 export function newPublications(status: Publication["status"] = "pending"): Publications {
   return Object.fromEntries(platforms.map(({ key }) => [key, { status, date: null }])) as Publications
 }
 
+/** 获取北京时间（Asia/Shanghai）的 YYYY-MM-DD 日期字符串 */
 export function dayKey(date = new Date()): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit",
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
   }).formatToParts(date)
   return ["year", "month", "day"].map(type => parts.find(part => part.type === type)?.value).join("-")
 }
@@ -52,6 +69,13 @@ export function shiftDay(date: string, days: number): string {
   return value.toISOString().slice(0, 10)
 }
 
+/** 计算两个 YYYY-MM-DD 日期之间的天数差（to - from） */
+export function diffDays(from: string, to: string): number {
+  const start = Date.parse(from + "T00:00:00Z")
+  const end = Date.parse(to + "T00:00:00Z")
+  return Math.round((end - start) / 86_400_000)
+}
+
 export function validDate(value: unknown): value is string {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
   const date = new Date(value + "T00:00:00Z")
@@ -59,31 +83,144 @@ export function validDate(value: unknown): value is string {
 }
 
 export const cycleLabels = {
-  unrecorded: "无发布日期",
+  unrecorded: "尚未发布",
   waiting: "间隔中",
-  due: "可发布",
+  due: "今日可发",
   overdue: "已超期",
 } as const
 export type CycleStatus = keyof typeof cycleLabels
-export type Cycle = { phoneId: string; last: string | null; start: string | null; end: string | null; status: CycleStatus }
+export type ReadinessStatus = "ready" | "preparing" | "empty"
 
-export function publishCycles(phones: Pick<Phone, "id">[], notes: Pick<Note, "phoneId" | "publications">[], today: string): Cycle[] {
-  const lastByPhone = new Map<string, string>()
+export type Cycle = {
+  phoneId: string
+  intervalDays: number
+  customInterval: boolean
+  last: string | null
+  lastNote: Note | null
+  nextDate: string | null
+  daysUntil: number | null
+  status: CycleStatus
+  readyNotes: Note[]
+  preparingCount: number
+  nextNote: Note | null
+  readiness: ReadinessStatus
+}
+
+/** 判断笔记是否至少在一个平台已发布 */
+export function isPublished(note: Pick<Note, "publications">): boolean {
+  return Object.values(note.publications).some(({ status }) => status === "published")
+}
+
+/** 获取笔记已发布的平台标签列表 */
+export function publishedPlatforms(note: Pick<Note, "publications">): string[] {
+  return platforms.filter(({ key }) => note.publications[key].status === "published").map(({ label }) => label)
+}
+
+/** 按先进先出规则为下一条待发布笔记排序：未发布过的优先，其次按生成日期升序 */
+function sortNextCandidates(a: Note, b: Note): number {
+  const aPublished = isPublished(a) ? 1 : 0
+  const bPublished = isPublished(b) ? 1 : 0
+  if (aPublished !== bPublished) return aPublished - bPublished
+  const aDate = a.generatedDate ?? "9999-99-99"
+  const bDate = b.generatedDate ?? "9999-99-99"
+  if (aDate !== bDate) return aDate.localeCompare(bDate)
+  return a.createdAt.localeCompare(b.createdAt)
+}
+
+/** 生成距离下次发布天数的清晰中文文案 */
+export function countdownLabel(cycle: Pick<Cycle, "status" | "daysUntil">): string {
+  if (cycle.status === "unrecorded" || cycle.daysUntil === null) return "尚未发布"
+  if (cycle.daysUntil > 0) return `还有 ${cycle.daysUntil} 天`
+  if (cycle.daysUntil === 0) return "今日可发"
+  return `已超期 ${Math.abs(cycle.daysUntil)} 天`
+}
+
+/** 计算每台手机的上次发布、倒计时天数与下次素材就绪状态 */
+export function publishCycles(
+  phones: Pick<Phone, "id" | "intervalDays">[],
+  notes: Note[],
+  today: string,
+  defaultIntervalDays = DEFAULT_PUBLISH_INTERVAL,
+): Cycle[] {
+  const lastByPhone = new Map<string, { date: string; note: Note }>()
+  const readyByPhone = new Map<string, Note[]>()
+  const preparingByPhone = new Map<string, Note[]>()
+
   for (const note of notes) {
+    // 统计该手机最近一次实际发布记录（日期最新；同日取最近更新的笔记）
+    let noteLatest: string | null = null
     for (const publication of Object.values(note.publications)) {
       const { status, date } = publication
-      if (status === "published" && date && date <= today && date > (lastByPhone.get(note.phoneId) ?? "")) {
-        lastByPhone.set(note.phoneId, date)
+      if (status === "published" && date && date <= today && (!noteLatest || date > noteLatest)) {
+        noteLatest = date
+      }
+    }
+    if (noteLatest) {
+      const current = lastByPhone.get(note.phoneId)
+      const newer = !current
+        || noteLatest > current.date
+        || (noteLatest === current.date && note.updatedAt > current.note.updatedAt)
+      if (newer) lastByPhone.set(note.phoneId, { date: noteLatest, note })
+    }
+
+    // 统计该手机待发布素材的就绪情况
+    if (isPending(note)) {
+      if (note.materialStage === "ready") {
+        const list = readyByPhone.get(note.phoneId) ?? []
+        list.push(note)
+        readyByPhone.set(note.phoneId, list)
+      } else if (note.materialStage === "preparing") {
+        const list = preparingByPhone.get(note.phoneId) ?? []
+        list.push(note)
+        preparingByPhone.set(note.phoneId, list)
       }
     }
   }
-  return phones.map(({ id }) => {
-    const last = lastByPhone.get(id)
-    if (!last) return { phoneId: id, last: null, start: null, end: null, status: "unrecorded" }
-    const start = shiftDay(last, 3)
-    const end = shiftDay(last, 4)
-    const status = today < start ? "waiting" : today <= end ? "due" : "overdue"
-    return { phoneId: id, last, start, end, status }
+
+  return phones.map(({ id, intervalDays: phoneInterval }) => {
+    const customInterval = typeof phoneInterval === "number" && Number.isInteger(phoneInterval) && phoneInterval >= MIN_PUBLISH_INTERVAL
+    const intervalDays = customInterval ? phoneInterval : defaultIntervalDays
+    const latest = lastByPhone.get(id)
+    const readyNotes = (readyByPhone.get(id) ?? []).sort(sortNextCandidates)
+    const preparingNotes = (preparingByPhone.get(id) ?? []).sort(sortNextCandidates)
+    const readiness: ReadinessStatus = readyNotes.length > 0 ? "ready" : preparingNotes.length > 0 ? "preparing" : "empty"
+    const nextNote = readyNotes[0] ?? preparingNotes[0] ?? null
+
+    if (!latest) {
+      return {
+        phoneId: id,
+        intervalDays,
+        customInterval,
+        last: null,
+        lastNote: null,
+        nextDate: null,
+        daysUntil: null,
+        status: "unrecorded",
+        readyNotes,
+        preparingCount: preparingNotes.length,
+        nextNote,
+        readiness,
+      }
+    }
+
+    const nextDate = shiftDay(latest.date, intervalDays)
+    const daysUntil = diffDays(today, nextDate)
+    const status: CycleStatus = daysUntil > 0 ? "waiting" : daysUntil === 0 ? "due" : "overdue"
+
+    return {
+      phoneId: id,
+      intervalDays,
+      customInterval,
+      last: latest.date,
+      lastNote: latest.note,
+      nextDate,
+      daysUntil,
+      status,
+      readyNotes,
+      preparingCount: preparingNotes.length,
+      nextNote,
+      readiness,
+    }
   })
 }
 

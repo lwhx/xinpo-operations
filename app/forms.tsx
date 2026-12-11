@@ -1,10 +1,11 @@
 "use client"
 
-import { CalendarCheck, FolderOpen, Save, X } from "lucide-react"
+import { CalendarCheck, FolderOpen, Save, SlidersHorizontal, X } from "lucide-react"
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 import {
-  dayKey, folderPath, materialStages, newPublications, platforms, publicationStages, validDate,
-  type Draft, type Note, type Phone, type Platform, type Publication, type Series, type Workspace,
+  MAX_PUBLISH_INTERVAL, MIN_PUBLISH_INTERVAL, dayKey, folderPath, isPending, materialStages,
+  newPublications, platforms, publicationStages, validDate,
+  type Draft, type Note, type Phone, type Platform, type Publication, type Series, type Settings, type Workspace,
 } from "../lib/workspace"
 
 export type Submit = (payload: Record<string, unknown>, message: string) => Promise<void>
@@ -87,7 +88,7 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
     }
   }
 
-  return <Dialog title={note ? "编辑笔记" : "新增笔记"} description="生成日期可手动修改或从文件夹名提取。每个平台的实际发布日期单独登记。" close={close} error={formError}>
+  return <Dialog title={note ? "编辑笔记" : "新增待发布笔记"} description="生成日期可手动修改或从文件夹名提取。每个平台的实际发布日期单独登记。" close={close} error={formError}>
     <form onSubmit={event => {
       event.preventDefault()
       void submit({ action: "saveNote", note: note ? { ...draft, id: note.id, revision: note.revision } : draft }, note ? "已更新笔记" : "已新增笔记")
@@ -154,6 +155,17 @@ export function ReleaseForm({ note, notes, phones, close, submit, saving, formEr
   const [date, setDate] = useState(today)
   const active = notes.find(item => item.id === id)
   const [error, setError] = useState("")
+
+  // 将待发布且素材就绪的笔记排在前面，方便登记
+  const orderedNotes = [...notes].sort((a, b) => {
+    const rank = (item: Note) => {
+      if (isPending(item) && item.materialStage === "ready") return 0
+      if (isPending(item)) return 1
+      return 2
+    }
+    return rank(a) - rank(b)
+  })
+
   function register(event: FormEvent) {
     event.preventDefault()
     if (!active || !selected.length) {
@@ -170,7 +182,11 @@ export function ReleaseForm({ note, notes, phones, close, submit, saving, formEr
     <form onSubmit={register}>
       <div className="dialog-body release-form">
         <label>笔记<select value={id} onChange={e => { setId(e.target.value); setError("") }} required>
-          <option value="">选择一条笔记</option>{notes.map(item => <option value={item.id} key={item.id}>{item.phoneId} · {item.folderName}</option>)}
+          <option value="">选择一条笔记</option>{orderedNotes.map(item =>
+            <option value={item.id} key={item.id}>
+              {item.phoneId} · {item.folderName}（{materialStages[item.materialStage]}{isPending(item) ? " · 待发" : ""}）
+            </option>,
+          )}
         </select></label>
         {active && <div className="field-hint">{phones.find(phone => phone.id === active.phoneId)?.account} · 生成日期 {active.generatedDate ?? "未登记"}</div>}
         <label>实际发布日期<input type="date" value={date} required max={today} min={active?.generatedDate ?? undefined} onChange={e => setDate(e.target.value)} /></label>
@@ -191,20 +207,71 @@ export function ReleaseForm({ note, notes, phones, close, submit, saving, formEr
 }
 
 type SettingsFormProps = { close: () => void; submit: Submit; saving: boolean; formError: string }
+const intervalPresets = [2, 3, 4, 5, 7]
 
-export function PhoneSettingsForm({ phone, close, submit, saving, formError }: SettingsFormProps & { phone: Phone }) {
+export function PhoneSettingsForm({ phone, defaultIntervalDays, close, submit, saving, formError }: SettingsFormProps & {
+  phone: Phone; defaultIntervalDays: number
+}) {
   const [value, setValue] = useState(phone)
-  return <Dialog title={`编辑 ${phone.id} 号手机`} close={close} error={formError}>
+  const [intervalInput, setIntervalInput] = useState(phone.intervalDays ? String(phone.intervalDays) : "")
+
+  return <Dialog title={`编辑 ${phone.id} 号手机`} description="可在此修改账号资料，或为这台手机单独设定发布间隔天数。" close={close} error={formError}>
     <form onSubmit={event => {
       event.preventDefault()
-      void submit({ action: "savePhone", phone: value }, "已保存手机资料")
+      const parsed = intervalInput.trim() === "" ? null : Number(intervalInput)
+      void submit({ action: "savePhone", phone: { ...value, intervalDays: parsed } }, "已保存手机资料")
     }}>
       <div className="dialog-body form-grid">
         <label>账号名称<input required maxLength={100} value={value.account} onChange={e => setValue({ ...value, account: e.target.value })} /></label>
         <label>内容定位<input required maxLength={200} value={value.positioning} onChange={e => setValue({ ...value, positioning: e.target.value })} /></label>
-        <label className="full">手机号<input type="tel" maxLength={40} value={value.phoneNumber} onChange={e => setValue({ ...value, phoneNumber: e.target.value })} /></label>
+        <label>手机号<input type="tel" maxLength={40} value={value.phoneNumber} onChange={e => setValue({ ...value, phoneNumber: e.target.value })} /></label>
+        <div>
+          <label>单独发布间隔（天）
+            <input type="number" min={MIN_PUBLISH_INTERVAL} max={MAX_PUBLISH_INTERVAL} step={1}
+              placeholder={`跟随全局（每 ${defaultIntervalDays} 天）`}
+              value={intervalInput} onChange={e => setIntervalInput(e.target.value)} />
+          </label>
+          <div className="preset-row">
+            <button type="button" className={"preset-pill" + (intervalInput === "" ? " active" : "")} onClick={() => setIntervalInput("")}>跟随全局({defaultIntervalDays}天)</button>
+            {intervalPresets.map(days =>
+              <button type="button" key={days} className={"preset-pill" + (intervalInput === String(days) ? " active" : "")}
+                onClick={() => setIntervalInput(String(days))}>{days}天</button>,
+            )}
+          </div>
+        </div>
       </div>
       <Actions close={close} saving={saving} />
+    </form>
+  </Dialog>
+}
+
+export function IntervalSettingsForm({ settings, customCount, close, submit, saving, formError }: SettingsFormProps & {
+  settings: Settings; customCount: number
+}) {
+  const [days, setDays] = useState(String(settings.defaultIntervalDays))
+  return <Dialog title="设置全局发布间隔"
+    description="控制所有未单独设置的手机「距离下次发还有几天」的计算标准。" close={close} error={formError}>
+    <form onSubmit={event => {
+      event.preventDefault()
+      void submit({ action: "saveSettings", settings: { defaultIntervalDays: Number(days) } }, `已将全局发布间隔更新为每 ${days} 天`)
+    }}>
+      <div className="dialog-body release-form">
+        <label>全局默认间隔天数（{MIN_PUBLISH_INTERVAL}–{MAX_PUBLISH_INTERVAL} 天）
+          <input type="number" required min={MIN_PUBLISH_INTERVAL} max={MAX_PUBLISH_INTERVAL} step={1}
+            value={days} onChange={e => setDays(e.target.value)} />
+        </label>
+        <div className="preset-row">
+          {intervalPresets.map(preset =>
+            <button type="button" key={preset} className={"preset-pill" + (days === String(preset) ? " active" : "")}
+              onClick={() => setDays(String(preset))}>每 {preset} 天</button>,
+          )}
+        </div>
+        <p className="field-hint">
+          示例：设为每 {Number(days) || settings.defaultIntervalDays} 天，上次发布后第 {Number(days) || settings.defaultIntervalDays} 天显示「今日可发」，之前显示「还有 X 天」，之后显示「已超期 X 天」。
+          {customCount > 0 ? ` 当前有 ${customCount} 台手机使用单独自定义间隔，不会受此影响。` : ""}
+        </p>
+      </div>
+      <Actions close={close} saving={saving} text="保存间隔设置" icon={<SlidersHorizontal size={16} />} />
     </form>
   </Dialog>
 }

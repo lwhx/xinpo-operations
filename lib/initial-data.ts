@@ -14,7 +14,7 @@ export const initialPhones: Phone[] = [
   ["11", "Arthur", "奢石餐桌", "18024133316"],
   ["12", "Vera", "洞石餐桌", "18145776668"],
   ["13", "Reed", "全屋配套", "18042818889"],
-].map(([id, account, positioning, phoneNumber]) => ({ id, account, positioning, phoneNumber }))
+].map(([id, account, positioning, phoneNumber]) => ({ id, account, positioning, phoneNumber, intervalDays: null }))
 
 export const initialSeries: Series[] = [
   ["01", "01", "01.网红时尚A系列"],

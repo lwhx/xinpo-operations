@@ -2,19 +2,33 @@
 
 import {
   CalendarClock, CalendarDays, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
-  Copy, FileText, FolderOpen, GripVertical, Layers3, Pencil, Phone, Send, Smartphone, Trash2,
+  Copy, FileText, FolderOpen, GripVertical, Layers3, Pencil, Phone, Plus, Send, SlidersHorizontal, Trash2,
 } from "lucide-react"
 import { useState, type ReactNode } from "react"
 import {
-  cycleLabels, folderPath, isPending, lastRelease, materialStages, platforms, publicationStages, shiftDay,
+  countdownLabel, folderPath, isPending, isPublished, lastRelease, materialStages, platforms,
+  publicationStages, shiftDay,
   type Cycle, type Note, type Phone as PhoneRecord, type Series, type Workspace,
 } from "../lib/workspace"
 
 export const shortDate = (date: string) => date.slice(5).replace("-", "/")
-export const windowLabel = (cycle: Cycle) => cycle.start && cycle.end ? shortDate(cycle.start) + " – " + shortDate(cycle.end) : "—"
 
 export function CycleBadge({ cycle }: { cycle: Cycle }) {
-  return <span className={"chip " + cycle.status}><i />{cycleLabels[cycle.status]}</span>
+  return <span className={"chip " + cycle.status}><i />{countdownLabel(cycle)}</span>
+}
+
+export function ReadinessBadge({ cycle }: { cycle: Cycle }) {
+  if (cycle.readiness === "ready") {
+    return <span className="readiness-chip ready"><i />已就绪 ({cycle.readyNotes.length})</span>
+  }
+  if (cycle.readiness === "preparing") {
+    return <span className="readiness-chip preparing"><i />制作中 ({cycle.preparingCount})</span>
+  }
+  return <span className="readiness-chip empty"><i />无待发素材</span>
+}
+
+export function MaterialBadge({ stage }: { stage: Note["materialStage"] }) {
+  return <span className={"stage-pill " + stage}>{materialStages[stage]}</span>
 }
 
 export function Empty({ children, icon = <FolderOpen size={24} /> }: { children: ReactNode; icon?: ReactNode }) {
@@ -28,8 +42,10 @@ type NoteActions = {
   copy: (path: string) => void
 }
 
-export function NotesTable({ notes, data, actions, condensed = false }: { notes: Note[]; data: Workspace; actions: NoteActions; condensed?: boolean }) {
-  if (!notes.length) return <Empty>没有符合条件的笔记</Empty>
+export function NotesTable({ notes, data, actions, condensed = false, emptyText = "没有符合条件的笔记" }: {
+  notes: Note[]; data: Workspace; actions: NoteActions; condensed?: boolean; emptyText?: string
+}) {
+  if (!notes.length) return <Empty>{emptyText}</Empty>
   return <div className="table-scroll"><table className="notes-table">
     <thead><tr><th scope="col">笔记文件夹</th><th scope="col">手机 / 内容定位</th><th scope="col">生成日期</th><th scope="col">最近实际发布</th><th scope="col">五平台状态</th><th scope="col">操作</th></tr></thead>
     <tbody>{notes.map(note => {
@@ -39,8 +55,13 @@ export function NotesTable({ notes, data, actions, condensed = false }: { notes:
       const series = data.series.find(item => item.id === note.seriesId)
       const unknownDate = Object.values(note.publications).some(item => item.status === "published" && !item.date)
       return <tr key={note.id}>
-        <td><button className="note-title" onClick={() => actions.edit(note)}>{note.folderName}</button>
-          <small>{[series?.name, note.model, !condensed ? materialStages[note.materialStage] : null].filter(Boolean).join(" · ") || "—"}</small></td>
+        <td>
+          <div className="note-title-line">
+            <button className="note-title" onClick={() => actions.edit(note)}>{note.folderName}</button>
+            {!condensed && <MaterialBadge stage={note.materialStage} />}
+          </div>
+          <small>{[series?.name, note.product && note.product !== note.folderName ? note.product : null, note.model].filter(Boolean).join(" · ") || "—"}</small>
+        </td>
         <td><div className="account-cell"><span className="phone-number">{note.phoneId}</span><span>{phone?.account}</span></div><small>{phone?.positioning}</small></td>
         <td className="record-date">{note.generatedDate ?? "—"}</td>
         <td className="record-date">{released ?? (unknownDate ? "日期待补" : "—")}</td>
@@ -62,21 +83,46 @@ export function NotesTable({ notes, data, actions, condensed = false }: { notes:
   </table></div>
 }
 
-export function Dashboard({ data, cycles, today, actions, openPhone, goNotes, goPending, goCalendar }: {
-  data: Workspace; cycles: Cycle[]; today: string; actions: NoteActions
-  openPhone: (id: string) => void; goNotes: () => void; goPending: () => void; goCalendar: () => void
+/** 按发稿紧迫度排序：已超期（超期越多越前） > 今日可发 > 间隔中（剩余越少越前） > 尚未发布 */
+function sortCycles(a: Cycle, b: Cycle) {
+  const score = { overdue: 0, due: 1, waiting: 2, unrecorded: 3 }
+  if (score[a.status] !== score[b.status]) return score[a.status] - score[b.status]
+  if (a.daysUntil !== null && b.daysUntil !== null && a.daysUntil !== b.daysUntil) return a.daysUntil - b.daysUntil
+  return a.phoneId.localeCompare(b.phoneId)
+}
+
+export function Dashboard({
+  data, cycles, today, defaultIntervalDays, actions,
+  openPhone, openPhoneSettings, openSettings, addNoteForPhone,
+  goNotes, goPending, goPublished, goCalendar,
+}: {
+  data: Workspace; cycles: Cycle[]; today: string; defaultIntervalDays: number; actions: NoteActions
+  openPhone: (id: string) => void
+  openPhoneSettings: (phone: PhoneRecord) => void
+  openSettings: () => void
+  addNoteForPhone: (phoneId: string) => void
+  goNotes: () => void; goPending: () => void; goPublished: () => void; goCalendar: () => void
 }) {
   const pending = data.notes.filter(isPending)
+  const readyPending = pending.filter(note => note.materialStage === "ready")
+  const published = data.notes.filter(isPublished)
   const due = cycles.filter(cycle => cycle.status === "due" || cycle.status === "overdue").length
   const todays = data.notes.filter(note => Object.values(note.publications).some(pub => pub.status === "published" && pub.date === today)).length
+
   const stats = [
-    { name: "手机与账号", value: data.phones.length, hint: "按手机编号管理", icon: Smartphone, color: "jade", click: () => openPhone("") },
-    { name: "待发布素材", value: pending.length, hint: "含待核实的记录", icon: Layers3, color: "blue", click: goPending },
-    { name: "可安排发布", value: due, hint: "含发布窗口已超期", icon: CalendarClock, color: "amber", click: goCalendar },
-    { name: "今日已发布", value: todays, hint: "按笔记去重统计", icon: CheckCircle2, color: "violet", click: goCalendar },
+    { name: "可安排发布", value: due, hint: `默认每 ${defaultIntervalDays} 天 · 含超期`, icon: CalendarClock, color: "amber", click: () => openPhone("") },
+    { name: "待发布笔记", value: pending.length, hint: `其中 ${readyPending.length} 条素材已就绪`, icon: Layers3, color: "blue", click: goPending },
+    { name: "已发布笔记", value: published.length, hint: "至少 1 个平台已发布", icon: CheckCircle2, color: "jade", click: goPublished },
+    { name: "今日已发布", value: todays, hint: "按笔记去重统计", icon: CalendarDays, color: "violet", click: goCalendar },
   ]
-  const score = { due: 0, overdue: 1, waiting: 2, unrecorded: 3 }
-  const ordered = [...cycles].sort((a, b) => score[a.status] - score[b.status] || a.phoneId.localeCompare(b.phoneId))
+
+  const ordered = [...cycles].sort(sortCycles)
+  const queueNotes = [...pending].sort((a, b) => {
+    const stageScore = (stage: Note["materialStage"]) => stage === "ready" ? 0 : 1
+    return stageScore(a.materialStage) - stageScore(b.materialStage)
+  })
+  const recentPublished = [...published].sort((a, b) => (lastRelease(b) ?? "").localeCompare(lastRelease(a) ?? "") || b.updatedAt.localeCompare(a.updatedAt))
+
   return <>
     <div className="stats">{stats.map(({ name, value, hint, icon: Icon, color, click }) =>
       <button className="stat" key={name} onClick={click}>
@@ -88,17 +134,74 @@ export function Dashboard({ data, cycles, today, actions, openPhone, goNotes, go
     <div className="dashboard-grid">
       <section className="card cycle-card">
         <header className="card-head">
-          <div><h2>手机发布节奏</h2><p>从上次实际发布起算，第 3–4 天进入发布窗口</p></div>
-          <button className="soft-button" onClick={() => openPhone("")}>全部 {data.phones.length} 台<ChevronRight size={15} /></button>
+          <div>
+            <h2>手机发布节奏与备稿状态</h2>
+            <p>一眼查看每台手机上次发的笔记、距下次发布天数与下次素材是否就绪</p>
+          </div>
+          <div className="card-head-actions">
+            <button className="button secondary small-button" onClick={openSettings}>
+              <SlidersHorizontal size={14} />全局每 {defaultIntervalDays} 天
+            </button>
+            <button className="soft-button" onClick={() => openPhone("")}>手机卡片<ChevronRight size={15} /></button>
+          </div>
         </header>
         <div className="table-scroll">
           <table className="cycle-table">
-            <thead><tr><th scope="col">手机 / 账号</th><th scope="col">上次实际发布</th><th scope="col">建议发布窗口</th><th scope="col">周期状态</th></tr></thead>
-            <tbody>{ordered.slice(0, 7).map(cycle => {
+            <thead>
+              <tr>
+                <th scope="col">手机 / 账号</th>
+                <th scope="col">上次发布</th>
+                <th scope="col">距下次发布</th>
+                <th scope="col">下次笔记就绪情况</th>
+              </tr>
+            </thead>
+            <tbody>{ordered.map(cycle => {
               const phone = data.phones.find(item => item.id === cycle.phoneId)
               return <tr key={cycle.phoneId}>
-                <td><button className="phone-cell" onClick={() => openPhone(cycle.phoneId)}><span className="phone-number">{cycle.phoneId}</span><span><strong>{phone?.account}</strong><small>{phone?.positioning}</small></span></button></td>
-                <td className="record-date">{cycle.last ?? "—"}</td><td className="record-date">{windowLabel(cycle)}</td><td><CycleBadge cycle={cycle} /></td>
+                <td>
+                  <button className="phone-cell" onClick={() => openPhone(cycle.phoneId)}>
+                    <span className="phone-number">{cycle.phoneId}</span>
+                    <span><strong>{phone?.account}</strong><small>{phone?.positioning}</small></span>
+                  </button>
+                </td>
+                <td>
+                  {cycle.lastNote ? (
+                    <div className="cell-stack">
+                      <button className="note-title compact" onClick={() => actions.edit(cycle.lastNote!)}>{cycle.lastNote.folderName}</button>
+                      <small className="record-date">{cycle.last}</small>
+                    </div>
+                  ) : <span className="muted-dash">—</span>}
+                </td>
+                <td>
+                  <div className="cell-stack">
+                    <CycleBadge cycle={cycle} />
+                    <small className="record-date interval-line">
+                      {cycle.nextDate ? `下次 ${shortDate(cycle.nextDate)} · ` : ""}
+                      {phone ? (
+                        <button className="inline-link" title="点击修改该手机间隔天数" onClick={() => openPhoneSettings(phone)}>
+                          每 {cycle.intervalDays} 天{cycle.customInterval ? "(自定义)" : ""}
+                        </button>
+                      ) : `每 ${cycle.intervalDays} 天`}
+                    </small>
+                  </div>
+                </td>
+                <td>
+                  <div className="next-note-cell">
+                    <div className="cell-stack">
+                      <ReadinessBadge cycle={cycle} />
+                      {cycle.nextNote ? (
+                        <button className="note-title compact" onClick={() => actions.edit(cycle.nextNote!)}>{cycle.nextNote.folderName}</button>
+                      ) : <small>请先添加待发布笔记</small>}
+                    </div>
+                    {cycle.nextNote ? (
+                      <button className="icon-button quick-icon" title="登记发布该笔记" aria-label={`登记发布 ${cycle.nextNote.folderName}`}
+                        onClick={() => actions.release(cycle.nextNote!)}><Send size={15} /></button>
+                    ) : (
+                      <button className="icon-button quick-icon" title="为该手机新增待发笔记" aria-label={`为 ${cycle.phoneId} 号手机新增笔记`}
+                        onClick={() => addNoteForPhone(cycle.phoneId)}><Plus size={15} /></button>
+                    )}
+                  </div>
+                </td>
               </tr>
             })}</tbody>
           </table>
@@ -106,36 +209,133 @@ export function Dashboard({ data, cycles, today, actions, openPhone, goNotes, go
       </section>
 
       <section className="card queue-card">
-        <header className="card-head"><div><h2>待发布素材</h2><p>按生成日期排列</p></div><button className="soft-button" onClick={goPending}>查看全部<ChevronRight size={15} /></button></header>
-        {pending.length ? <div className="queue-list">{pending.slice(0, 4).map(note =>
+        <header className="card-head">
+          <div><h2>待发布素材</h2><p>优先展示已就绪的笔记</p></div>
+          <button className="soft-button" onClick={goPending}>查看全部<ChevronRight size={15} /></button>
+        </header>
+        {queueNotes.length ? <div className="queue-list">{queueNotes.slice(0, 6).map(note =>
           <article className="queue-item" key={note.id}>
             <div className="queue-icon"><FileText size={19} /></div>
             <div className="queue-content">
               <button className="note-title" onClick={() => actions.edit(note)}>{note.folderName}</button>
-              <span><span className="queue-phone">{note.phoneId} 号手机</span>{note.generatedDate && <><i />{shortDate(note.generatedDate)} 生成</>}</span>
+              <span>
+                <span className="queue-phone">{note.phoneId} 号</span>
+                <MaterialBadge stage={note.materialStage} />
+                {note.generatedDate && <><i />{shortDate(note.generatedDate)}</>}
+              </span>
             </div>
             <button className="icon-button quick-icon" aria-label={note.folderName + "快捷登记"} title="快速登记发布" onClick={() => actions.release(note)}><Send size={17} /></button>
           </article>
         )}</div> : <Empty>暂无待发布素材</Empty>}
       </section>
     </div>
+
     <section className="card recent-card">
-      <header className="card-head"><div><h2>近期笔记</h2><p>按图文生成日期排列</p></div><button className="soft-button" onClick={goNotes}>全部笔记<ChevronRight size={15} /></button></header>
-      <NotesTable notes={data.notes.slice(0, 5)} data={data} actions={actions} condensed />
+      <header className="card-head">
+        <div><h2>近期已发布笔记</h2><p>按最近实际发布日期倒序排列</p></div>
+        <div className="card-head-actions">
+          <button className="soft-button" onClick={goPublished}>全部已发 ({published.length})<ChevronRight size={15} /></button>
+          <button className="soft-button" onClick={goNotes}>全部笔记<ChevronRight size={15} /></button>
+        </div>
+      </header>
+      <NotesTable notes={recentPublished.slice(0, 5)} data={data} actions={actions} condensed emptyText="暂无已发布笔记，点击右上角「登记发布」开始记录" />
     </section>
   </>
 }
 
-export function PhonesView({ data, cycles, edit, notes }: { data: Workspace; cycles: Cycle[]; edit: (item: PhoneRecord) => void; notes: (id: string) => void }) {
-  return <div className="phone-grid">{data.phones.map(phone => {
-    const cycle = cycles.find(item => item.phoneId === phone.id)!
-    return <section className="card phone-card" key={phone.id}>
-      <div className="phone-head"><span className="phone-number large">{phone.id}</span><div><h2>{phone.account}</h2><p>{phone.positioning}</p></div><button className="icon-button" aria-label={"编辑手机 " + phone.id} title="编辑手机" onClick={() => edit(phone)}><Pencil size={17} /></button></div>
-      <div className="phone-contact"><Phone size={15} />{phone.phoneNumber || "手机号未填写"}</div>
-      <div className="phone-facts"><div><span>上次实际发布</span><strong>{cycle.last ?? "—"}</strong></div><div><span>发布窗口</span><strong>{windowLabel(cycle)}</strong></div></div>
-      <div className="phone-bottom"><CycleBadge cycle={cycle} /><button className="text-button" onClick={() => notes(phone.id)}>查看笔记</button></div>
+export function PhonesView({
+  data, cycles, defaultIntervalDays, edit, openSettings, editNote, releaseNote, addNote,
+  openPending, openPublished, notes,
+}: {
+  data: Workspace; cycles: Cycle[]; defaultIntervalDays: number
+  edit: (item: PhoneRecord) => void
+  openSettings: () => void
+  editNote: (note: Note) => void
+  releaseNote: (note: Note) => void
+  addNote: (phoneId: string) => void
+  openPending: (phoneId: string) => void
+  openPublished: (phoneId: string) => void
+  notes: (id: string) => void
+}) {
+  const customCount = data.phones.filter(phone => phone.intervalDays !== null).length
+  return <>
+    <section className="card settings-bar">
+      <div className="settings-bar-info">
+        <span className="stat-icon jade"><SlidersHorizontal size={18} /></span>
+        <div>
+          <strong>全局默认发布间隔：每 {defaultIntervalDays} 天发一次</strong>
+          <p>{customCount > 0 ? `已有 ${customCount} 台手机使用单独自定义间隔，其余手机跟随全局设置。` : "当前所有手机均跟随全局默认间隔；点击任意手机右上角编辑图标可单独设置。"}</p>
+        </div>
+      </div>
+      <button className="button secondary" onClick={openSettings}><SlidersHorizontal size={15} />修改默认间隔</button>
     </section>
-  })}</div>
+
+    <div className="phone-grid">{data.phones.map(phone => {
+      const cycle = cycles.find(item => item.phoneId === phone.id)!
+      return <section className="card phone-card" key={phone.id}>
+        <div className="phone-head">
+          <span className="phone-number large">{phone.id}</span>
+          <div className="phone-head-text">
+            <div className="phone-title-row">
+              <h2>{phone.account}</h2>
+              <span className={"interval-tag" + (cycle.customInterval ? " custom" : "")}>
+                {cycle.customInterval ? `自定义 · 每 ${cycle.intervalDays} 天` : `每 ${cycle.intervalDays} 天`}
+              </span>
+            </div>
+            <p>{phone.positioning}</p>
+          </div>
+          <button className="icon-button" aria-label={"编辑手机 " + phone.id} title="编辑手机与间隔天数" onClick={() => edit(phone)}><Pencil size={17} /></button>
+        </div>
+
+        <div className="phone-contact"><Phone size={15} />{phone.phoneNumber || "手机号未填写"}</div>
+
+        <div className="phone-facts">
+          <div>
+            <span>上次发布日期</span>
+            <strong>{cycle.last ?? "尚未发布"}</strong>
+          </div>
+          <div>
+            <span>距下次发布</span>
+            <div className="phone-fact-badge"><CycleBadge cycle={cycle} /></div>
+            {cycle.nextDate && <small className="record-date">建议 {shortDate(cycle.nextDate)}</small>}
+          </div>
+        </div>
+
+        <div className="phone-section">
+          <span className="phone-section-label">上次发了什么</span>
+          {cycle.lastNote ? (
+            <button className="note-title compact" onClick={() => editNote(cycle.lastNote!)}>{cycle.lastNote.folderName}</button>
+          ) : <p className="phone-section-empty">暂无发布记录</p>}
+        </div>
+
+        <div className="phone-section">
+          <div className="phone-section-head">
+            <span className="phone-section-label">下次素材就绪</span>
+            <ReadinessBadge cycle={cycle} />
+          </div>
+          {cycle.nextNote ? (
+            <div className="phone-next-row">
+              <button className="note-title compact" onClick={() => editNote(cycle.nextNote!)}>{cycle.nextNote.folderName}</button>
+              <button className="button secondary small-button" onClick={() => releaseNote(cycle.nextNote!)}><Send size={13} />登记发布</button>
+            </div>
+          ) : (
+            <div className="phone-next-row">
+              <p className="phone-section-empty">还没有待发布笔记</p>
+              <button className="button secondary small-button" onClick={() => addNote(phone.id)}><Plus size={14} />添加笔记</button>
+            </div>
+          )}
+        </div>
+
+        <div className="phone-bottom">
+          <div className="phone-links">
+            <button className="text-button" onClick={() => openPending(phone.id)}>待发 ({cycle.readyNotes.length + cycle.preparingCount})</button>
+            <button className="text-button" onClick={() => openPublished(phone.id)}>已发</button>
+            <button className="text-button" onClick={() => notes(phone.id)}>全部笔记</button>
+          </div>
+        </div>
+      </section>
+    })}</div>
+  </>
 }
 
 export function SeriesView({ data, edit, remove, move, copy, notes, saving }: {
@@ -215,9 +415,20 @@ export function CalendarView({ data, cycles, today, edit }: { data: Workspace; c
     if (showGenerated && note.generatedDate) add({ kind: "generated", day: note.generatedDate, label: note.folderName, detail: note.phoneId + " 号 · 图文生成", note })
   }
   if (showWindow) for (const cycle of cycles.filter(cycle => !phoneId || cycle.phoneId === phoneId)) {
-    if (!cycle.start || !cycle.end) continue
+    if (!cycle.nextDate) continue
     const account = data.phones.find(item => item.id === cycle.phoneId)?.account
-    for (const day of [cycle.start, cycle.end]) add({ kind: "window", day, label: `${cycle.phoneId} 号 · ${account}`, detail: "建议发布窗口 · " + windowLabel(cycle) })
+    const readinessText = cycle.readiness === "ready"
+      ? `下条已就绪：${cycle.nextNote?.folderName}`
+      : cycle.readiness === "preparing"
+        ? `制作中：${cycle.nextNote?.folderName}`
+        : "暂无待发素材"
+    add({
+      kind: "window",
+      day: cycle.nextDate,
+      label: `${cycle.phoneId} 号 · ${account}`,
+      detail: `建议发布日（每 ${cycle.intervalDays} 天）· ${countdownLabel(cycle)} · ${readinessText}`,
+      note: cycle.nextNote ?? undefined,
+    })
   }
   const selectedEvents = byDay.get(selected) ?? []
   function move(delta: number) {
@@ -240,7 +451,7 @@ export function CalendarView({ data, cycles, today, edit }: { data: Workspace; c
           <option value="">全部手机</option>{data.phones.map(phone => <option key={phone.id} value={phone.id}>{phone.id} · {phone.account}</option>)}
         </select>
       </header>
-      <div className="calendar-toolbar"><span className="calendar-legend actual"><i />实际发布</span><label><input type="checkbox" checked={showWindow} onChange={e => setShowWindow(e.target.checked)} />建议窗口</label><label><input type="checkbox" checked={showGenerated} onChange={e => setShowGenerated(e.target.checked)} />图文生成</label></div>
+      <div className="calendar-toolbar"><span className="calendar-legend actual"><i />实际发布</span><label><input type="checkbox" checked={showWindow} onChange={e => setShowWindow(e.target.checked)} />建议发布日</label><label><input type="checkbox" checked={showGenerated} onChange={e => setShowGenerated(e.target.checked)} />图文生成</label></div>
       <div className="calendar-grid">
         {"一二三四五六日".split("").map(day => <span className="weekday" key={day}>{day}</span>)}
         {dates.map(day => {
@@ -264,4 +475,3 @@ export function CalendarView({ data, cycles, today, edit }: { data: Workspace; c
     </section>
   </div>
 }
-

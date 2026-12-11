@@ -1,7 +1,8 @@
 import { initialNotes, initialPhones, initialSeries } from "./initial-data"
 import {
+  DEFAULT_PUBLISH_INTERVAL, MAX_PUBLISH_INTERVAL, MIN_PUBLISH_INTERVAL,
   dayKey, materialStages, platforms, publicationStages, validDate,
-  type Draft, type Note, type Phone, type Publications, type Series, type Workspace,
+  type Draft, type Note, type Phone, type Publications, type Series, type Settings, type Workspace,
 } from "./workspace"
 
 export class ApiError extends Error {
@@ -31,9 +32,20 @@ function noteFields(note: Draft) {
   ]
 }
 
+const defaultIntervalKey = "default_interval_days"
+
+/** 确保历史数据库实例也具备自定义发布间隔所需的表和字段 */
+async function ensureIntervalSchema(db: D1Database) {
+  await db.prepare("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)").run()
+  const { results } = await db.prepare("PRAGMA table_info(phone_accounts)").all<{ name: string }>()
+  if (!results.some(column => column.name === "publish_interval_days")) {
+    await db.prepare("ALTER TABLE phone_accounts ADD COLUMN publish_interval_days INTEGER").run()
+  }
+}
+
 let initialized: Promise<void> | undefined
 export function initialize(db: D1Database) {
-  initialized ??= seed(db).then(async () => {
+  initialized ??= ensureIntervalSchema(db).then(() => seed(db)).then(async () => {
     const unsorted = await db.prepare("SELECT id FROM series_folders WHERE sort_order = 0 LIMIT 1").first()
     if (unsorted) await applySeriesOrder(db, []).run()
   }).catch(error => {
@@ -61,15 +73,27 @@ async function seed(db: D1Database) {
 }
 
 export async function readWorkspace(db: D1Database): Promise<Workspace> {
-  const [phones, series, notes] = await db.batch<Phone | Series | NoteRow>([
-    db.prepare("SELECT id, account, positioning, phone_number AS phoneNumber FROM phone_accounts ORDER BY id"),
+  const [phones, series, notes, settingsRows] = await db.batch<Phone | Series | NoteRow | { key: string; value: string }>([
+    db.prepare("SELECT id, account, positioning, phone_number AS phoneNumber, publish_interval_days AS intervalDays FROM phone_accounts ORDER BY id"),
     db.prepare("SELECT id, phone_id AS phoneId, name, path FROM series_folders ORDER BY " + seriesOrder),
     db.prepare(`SELECT ${dataColumns} FROM notes ORDER BY COALESCE(generated_date, '') DESC, created_at DESC, id DESC`),
+    db.prepare("SELECT key, value FROM app_settings WHERE key = ?").bind(defaultIntervalKey),
   ])
+  const rawInterval = (settingsRows.results as { key: string; value: string }[])[0]?.value
+  const parsedInterval = rawInterval ? Number(rawInterval) : NaN
+  const defaultIntervalDays = Number.isInteger(parsedInterval)
+    && parsedInterval >= MIN_PUBLISH_INTERVAL
+    && parsedInterval <= MAX_PUBLISH_INTERVAL
+    ? parsedInterval
+    : DEFAULT_PUBLISH_INTERVAL
   return {
-    phones: phones.results as Phone[],
+    phones: (phones.results as Phone[]).map(phone => ({
+      ...phone,
+      intervalDays: typeof phone.intervalDays === "number" ? phone.intervalDays : null,
+    })),
     series: series.results as Series[],
     notes: (notes.results as NoteRow[]).map(row => ({ ...row, publications: JSON.parse(row.publications) })),
+    settings: { defaultIntervalDays },
   }
 }
 
@@ -146,6 +170,18 @@ function parseNote(value: unknown): Draft {
   }
 }
 
+function intervalDays(value: unknown, required = false): number | null {
+  if (value === undefined || value === null || value === "") {
+    if (required) throw new ApiError(`发布间隔必须是 ${MIN_PUBLISH_INTERVAL}–${MAX_PUBLISH_INTERVAL} 之间的整数天。`)
+    return null
+  }
+  const num = typeof value === "number" ? value : Number(value)
+  if (!Number.isInteger(num) || num < MIN_PUBLISH_INTERVAL || num > MAX_PUBLISH_INTERVAL) {
+    throw new ApiError(`发布间隔必须是 ${MIN_PUBLISH_INTERVAL}–${MAX_PUBLISH_INTERVAL} 之间的整数天。`)
+  }
+  return num
+}
+
 function parsePhone(value: unknown): Phone {
   const item = object(value)
   return {
@@ -153,12 +189,23 @@ function parsePhone(value: unknown): Phone {
     account: field(item.account, "账号名称", 100, true),
     positioning: field(item.positioning, "内容定位", 200, true),
     phoneNumber: field(item.phoneNumber, "手机号", 40),
+    intervalDays: intervalDays(item.intervalDays),
   }
 }
 
+function parseSettings(value: unknown): Settings {
+  const item = object(value)
+  return { defaultIntervalDays: intervalDays(item.defaultIntervalDays, true)! }
+}
+
 function updatePhone(db: D1Database, phone: Phone) {
-  return db.prepare("UPDATE phone_accounts SET account = ?, positioning = ?, phone_number = ? WHERE id = ?")
-    .bind(phone.account, phone.positioning, phone.phoneNumber, phone.id)
+  return db.prepare("UPDATE phone_accounts SET account = ?, positioning = ?, phone_number = ?, publish_interval_days = ? WHERE id = ?")
+    .bind(phone.account, phone.positioning, phone.phoneNumber, phone.intervalDays, phone.id)
+}
+
+function updateSettings(db: D1Database, settings: Settings) {
+  return db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    .bind(defaultIntervalKey, String(settings.defaultIntervalDays))
 }
 
 function parseSeries(value: unknown): Omit<Series, "id"> {
@@ -293,6 +340,9 @@ async function importBackup(db: D1Database, payload: Json) {
       .bind(id, ...noteFields(note), time(item.createdAt), time(item.updatedAt))
   })
   const settings = includeSettings ? phones.map(value => updatePhone(db, parsePhone(value))) : []
+  if (includeSettings && backup.settings !== undefined) {
+    settings.push(updateSettings(db, parseSettings(backup.settings)))
+  }
   const batch = [...newSeries, ...inserts, ...settings, ...seriesUpdates]
   if (includeSettings && backupSeriesIds.size) batch.push(applySeriesOrder(db, [...backupSeriesIds]))
   const result = batch.length ? await db.batch(batch) : []
@@ -313,6 +363,9 @@ export async function mutate(db: D1Database, payload: Json) {
     }
     case "savePhone":
       await updatePhone(db, parsePhone(payload.phone)).run()
+      return {}
+    case "saveSettings":
+      await updateSettings(db, parseSettings(payload.settings)).run()
       return {}
     case "createSeries": {
       const series = parseSeries(payload.series)
