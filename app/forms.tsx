@@ -1,29 +1,37 @@
 "use client"
 
-import { CalendarCheck, FolderOpen, Save, SlidersHorizontal, X } from "lucide-react"
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { CalendarCheck, FolderOpen, ListPlus, Plus, Save, SlidersHorizontal, X } from "lucide-react"
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import {
-  MAX_PUBLISH_INTERVAL, MIN_PUBLISH_INTERVAL, dayKey, folderPath, isPending, materialStages,
-  newPublications, platforms, publicationStages, validDate,
+  ALL_PLATFORM_KEYS, MAX_PUBLISH_INTERVAL, MIN_PUBLISH_INTERVAL, dayKey, folderPath,
+  isPending, materialStages, newPublications, parseFolderMetadata, platforms, publicationStages,
   type Draft, type Note, type Phone, type Platform, type Publication, type Series, type Settings, type Workspace,
 } from "../lib/workspace"
 
-export type Submit = (payload: Record<string, unknown>, message: string) => Promise<void>
+export type Submit = (
+  payload: Record<string, unknown>,
+  message: string,
+  options?: { keepOpen?: boolean },
+) => Promise<boolean>
 
-export function Dialog({ title, description, close, children, error }: {
-  title: string; description?: string; close: () => void; children: ReactNode; error?: string
+export function Dialog({ title, description, close, children, error, wide = false }: {
+  title: string; description?: string; close: () => void; children: ReactNode; error?: string; wide?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const element = ref.current
     element?.showModal()
-    return () => element?.close()
+    return () => {
+      element?.close()
+      if (opener && opener.isConnected) opener.focus({ preventScroll: true })
+    }
   }, [])
   return (
-    <dialog ref={ref} className="dialog" aria-labelledby="dialog-title" onCancel={event => { event.preventDefault(); close() }}>
+    <dialog ref={ref} className={"dialog" + (wide ? " dialog-wide" : "")} aria-labelledby="dialog-title" onCancel={event => { event.preventDefault(); close() }}>
       <header className="dialog-head">
         <div><h2 id="dialog-title">{title}</h2>{description && <p>{description}</p>}</div>
-        <button className="icon-button" aria-label="关闭窗口" onClick={close}><X size={21} /></button>
+        <button type="button" className="icon-button" aria-label="关闭窗口" onClick={close}><X size={20} aria-hidden="true" /></button>
       </header>
       {error && <div className="dialog-error" role="alert">{error}</div>}
       {children}
@@ -31,11 +39,12 @@ export function Dialog({ title, description, close, children, error }: {
   )
 }
 
-function Actions({ close, saving, text = "保存", icon = <Save size={16} /> }: {
-  close: () => void; saving: boolean; text?: string; icon?: ReactNode
+function Actions({ close, saving, text = "保存", icon = <Save size={16} aria-hidden="true" />, extra }: {
+  close: () => void; saving: boolean; text?: string; icon?: ReactNode; extra?: ReactNode
 }) {
   return <footer className="dialog-actions">
     <button type="button" className="button secondary" onClick={close} disabled={saving}>取消</button>
+    {extra}
     <button className="button primary" disabled={saving}>{icon}{saving ? "正在保存…" : text}</button>
   </footer>
 }
@@ -53,22 +62,47 @@ function defaultGeneratedDate(note: Note | undefined, today: string) {
   return publishedBeforeToday ? null : today
 }
 
+function pendingPlatformsFor(note?: Note): Platform[] {
+  if (!note) return []
+  return platforms
+    .filter(({ key }) => note.publications[key].status === "pending" || note.publications[key].status === "unknown")
+    .map(({ key }) => key)
+}
+
 export function NoteForm({ note, data, initialPhone, close, submit, saving, formError }: {
   note?: Note; data: Workspace; initialPhone?: string; close: () => void; submit: Submit; saving: boolean; formError: string
 }) {
   const today = dayKey()
+  const enabledPlatforms = data.settings?.defaultPlatforms ?? ALL_PLATFORM_KEYS
+  const folderInputRef = useRef<HTMLInputElement>(null)
+  const continueRef = useRef(false)
+
+  function createBlankDraft(phoneId: string, seriesId: string | null): Draft {
+    return {
+      phoneId,
+      seriesId,
+      folderName: "",
+      product: "",
+      model: "",
+      generatedDate: today,
+      folderPath: "",
+      materialStage: "ready",
+      remarks: "",
+      publications: newPublications("pending", enabledPlatforms),
+    }
+  }
+
   const [draft, setDraft] = useState<Draft>(() => {
     const phoneId = note?.phoneId ?? initialPhone ?? ""
-    const existing = note ?? {
-      folderName: "", product: "", model: "", folderPath: "",
-      materialStage: "ready", remarks: "", publications: newPublications(),
+    if (note) {
+      return {
+        ...note,
+        phoneId,
+        seriesId: note.seriesId ?? defaultNoteSeries(data.series, phoneId),
+        generatedDate: defaultGeneratedDate(note, today),
+      }
     }
-    return {
-      ...existing,
-      phoneId,
-      seriesId: note?.seriesId ?? defaultNoteSeries(data.series, phoneId),
-      generatedDate: defaultGeneratedDate(note, today),
-    }
+    return createBlankDraft(phoneId, defaultNoteSeries(data.series, phoneId))
   })
   const selectedPhone = data.phones.find(phone => phone.id === draft.phoneId)
   const series = data.series.filter(folder => folder.phoneId === draft.phoneId ||
@@ -77,22 +111,35 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
   const changePublication = (key: Platform, patch: Partial<Publication>) =>
     setDraft(old => ({ ...old, publications: { ...old.publications, [key]: { ...old.publications[key], ...patch } } }))
 
-  function autofill() {
-    const parts = draft.folderName.match(/^(\d{2})-(\d{2})[-\s]*(.+)$/)
-    if (!parts) return
-    const currentYear = today.slice(0, 4)
-    let candidate = currentYear + "-" + parts[1] + "-" + parts[2]
-    if (candidate > today) candidate = (Number(currentYear) - 1) + candidate.slice(4)
-    if (validDate(candidate)) {
-      setDraft(old => ({ ...old, generatedDate: candidate, product: old.product || parts[3].trim() }))
+  function autofill(overwriteDate = true) {
+    const parsed = parseFolderMetadata(draft.folderName, today)
+    if (!parsed.generatedDate && !parsed.product) return
+    setDraft(old => ({
+      ...old,
+      generatedDate: parsed.generatedDate && (overwriteDate || !old.generatedDate || old.generatedDate === today)
+        ? parsed.generatedDate
+        : old.generatedDate,
+      product: old.product || parsed.product,
+    }))
+  }
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault()
+    const keepOpen = !note && continueRef.current
+    continueRef.current = false
+    const ok = await submit(
+      { action: "saveNote", note: note ? { ...draft, id: note.id, revision: note.revision } : draft },
+      note ? "已更新笔记" : keepOpen ? "已保存，可继续新增下一条" : "已新增笔记",
+      { keepOpen },
+    )
+    if (ok && keepOpen) {
+      setDraft(old => createBlankDraft(old.phoneId, old.seriesId))
+      window.setTimeout(() => folderInputRef.current?.focus(), 0)
     }
   }
 
-  return <Dialog title={note ? "编辑笔记" : "新增待发布笔记"} description="生成日期可手动修改或从文件夹名提取。每个平台的实际发布日期单独登记。" close={close} error={formError}>
-    <form onSubmit={event => {
-      event.preventDefault()
-      void submit({ action: "saveNote", note: note ? { ...draft, id: note.id, revision: note.revision } : draft }, note ? "已更新笔记" : "已新增笔记")
-    }}>
+  return <Dialog title={note ? "编辑笔记" : "新增待发布笔记"} description="输入「MM-DD-产品名」后失焦自动提取日期与产品名。平台默认按全局发布规则初始化。" close={close} error={formError}>
+    <form onSubmit={event => { void handleSubmit(event) }}>
       <div className="dialog-body">
         <div className="form-grid">
           <label>手机编号 <span className="required">*</span><select value={draft.phoneId} required onChange={e => {
@@ -112,11 +159,15 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
             {series.map(folder => <option key={folder.id} value={folder.id}>{folder.name}{folder.phoneId !== draft.phoneId ? "（当前归属 " + folder.phoneId + " 号）" : ""}</option>)}
           </select></label>
           {selectedPhone && <div className="field-hint full">内容定位 · {selectedPhone.positioning}</div>}
-          <label className="full">笔记文件夹名称 <span className="required">*</span><input required maxLength={250} placeholder="例如 12-09-大黑牛床" value={draft.folderName} onChange={e => change("folderName", e.target.value)} /></label>
+          <label className="full">笔记文件夹名称 <span className="required">*</span>
+            <input ref={folderInputRef} required maxLength={250} placeholder="例如 12-09-大黑牛床（失焦自动提取日期和产品名）"
+              value={draft.folderName} onChange={e => change("folderName", e.target.value)}
+              onBlur={() => autofill(false)} />
+          </label>
           <label>产品名称<input maxLength={160} value={draft.product} onChange={e => change("product", e.target.value)} /></label>
           <label>产品型号<input maxLength={100} value={draft.model} onChange={e => change("model", e.target.value)} /></label>
           <div><label>图文生成日期<input type="date" max={today} value={draft.generatedDate ?? ""} onChange={e => change("generatedDate", e.target.value || null)} /></label>
-            {/^(\d{2})-(\d{2})[-\s]*(.+)$/.test(draft.folderName) && <button type="button" className="text-button field-action" onClick={autofill}>从文件夹名提取日期</button>}
+            {/^(\d{1,2})-(\d{1,2})[-\s_]*(.+)$/.test(draft.folderName.trim()) && <button type="button" className="text-button field-action" onClick={() => autofill(true)}>重新从文件夹名提取</button>}
           </div>
           <label>素材状态<select value={draft.materialStage} onChange={e => change("materialStage", e.target.value as Draft["materialStage"])}>
             {Object.entries(materialStages).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -141,7 +192,16 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
         </div>
         <label className="remarks">备注<textarea maxLength={3000} rows={2} value={draft.remarks} onChange={e => change("remarks", e.target.value)} /></label>
       </div>
-      <Actions close={close} saving={saving} text={note ? "保存修改" : "保存笔记"} />
+      <Actions
+        close={close}
+        saving={saving}
+        text={note ? "保存修改" : "保存笔记"}
+        extra={!note && (
+          <button type="submit" className="button secondary" disabled={saving} onClick={() => { continueRef.current = true }}>
+            <Plus size={15} />保存并继续新增
+          </button>
+        )}
+      />
     </form>
   </Dialog>
 }
@@ -150,7 +210,8 @@ export function ReleaseForm({ note, notes, phones, close, submit, saving, formEr
   note?: Note; notes: Note[]; phones: Phone[]; close: () => void; submit: Submit; saving: boolean; formError: string
 }) {
   const [id, setId] = useState(note?.id ?? "")
-  const [selected, setSelected] = useState<Platform[]>(["xiaohongshu"])
+  const [selected, setSelected] = useState<Platform[]>(() => pendingPlatformsFor(note))
+  const [skipRest, setSkipRest] = useState(false)
   const today = dayKey()
   const [date, setDate] = useState(today)
   const active = notes.find(item => item.id === id)
@@ -166,6 +227,17 @@ export function ReleaseForm({ note, notes, phones, close, submit, saving, formEr
     return rank(a) - rank(b)
   })
 
+  const activePendingPlatforms = pendingPlatformsFor(active)
+  const remainingUnselectedPending = activePendingPlatforms.filter(key => !selected.includes(key))
+
+  function selectNote(nextId: string) {
+    setId(nextId)
+    setError("")
+    const found = notes.find(item => item.id === nextId)
+    setSelected(pendingPlatformsFor(found))
+    setSkipRest(false)
+  }
+
   function register(event: FormEvent) {
     event.preventDefault()
     if (!active || !selected.length) {
@@ -176,32 +248,247 @@ export function ReleaseForm({ note, notes, phones, close, submit, saving, formEr
       !window.confirm("所选平台已有实际发布日期。要用所选日期覆盖吗？")) return
     const publications = { ...active.publications }
     for (const key of selected) publications[key] = { status: "published", date }
+    if (skipRest) {
+      for (const key of remainingUnselectedPending) {
+        publications[key] = { status: "skipped", date: null }
+      }
+    }
     void submit({ action: "saveNote", note: { ...active, publications } }, "已登记实际发布日期")
   }
-  return <Dialog title="登记发布" description="可以选今天，也可以补录过去的实际发布日期。" close={close} error={formError}>
+
+  return <Dialog title="登记发布" description="选择笔记后自动勾选待发平台，可按当天或补录历史实际发布日期。" close={close} error={formError}>
     <form onSubmit={register}>
       <div className="dialog-body release-form">
-        <label>笔记<select value={id} onChange={e => { setId(e.target.value); setError("") }} required>
+        <label>笔记<select value={id} onChange={e => selectNote(e.target.value)} required>
           <option value="">选择一条笔记</option>{orderedNotes.map(item =>
             <option value={item.id} key={item.id}>
-              {item.phoneId} · {item.folderName}（{materialStages[item.materialStage]}{isPending(item) ? " · 待发" : ""}）
+              {item.phoneId} · {item.folderName}（{materialStages[item.materialStage]}{isPending(item) ? " · 待发" : " · 已完成"}）
             </option>,
           )}
         </select></label>
         {active && <div className="field-hint">{phones.find(phone => phone.id === active.phoneId)?.account} · 生成日期 {active.generatedDate ?? "未登记"}</div>}
         <label>实际发布日期<input type="date" value={date} required max={today} min={active?.generatedDate ?? undefined} onChange={e => setDate(e.target.value)} /></label>
-        <fieldset><legend>本次发布平台</legend>
-          <div className="check-grid">{platforms.map(({ key, label }) => <label key={key} className={selected.includes(key) ? "checked" : ""}>
-            <input type="checkbox" checked={selected.includes(key)} onChange={e => {
-              setSelected(old => e.target.checked ? [...old, key] : old.filter(value => value !== key))
-              setError("")
-            }} />
-            <span>{label}{active?.publications[key].date && <small>{active.publications[key].date}</small>}</span>
-          </label>)}</div>
+        <fieldset>
+          <div className="fieldset-head">
+            <legend>本次发布平台</legend>
+            {active && <div className="quick-select-links">
+              <button type="button" className="text-button" onClick={() => setSelected(activePendingPlatforms)}>仅选待发({activePendingPlatforms.length})</button>
+              <button type="button" className="text-button" onClick={() => setSelected([...ALL_PLATFORM_KEYS])}>全选</button>
+              <button type="button" className="text-button" onClick={() => setSelected([])}>清空</button>
+            </div>}
+          </div>
+          <div className="check-grid">{platforms.map(({ key, label }) => {
+            const pub = active?.publications[key]
+            const statusText = pub?.status === "published"
+              ? (pub.date ?? "已发布")
+              : pub ? publicationStages[pub.status] : ""
+            return <label key={key} className={(selected.includes(key) ? "checked " : "") + (pub?.status === "published" ? "is-published" : "")}>
+              <input type="checkbox" checked={selected.includes(key)} onChange={e => {
+                setSelected(old => e.target.checked ? [...old, key] : old.filter(value => value !== key))
+                setError("")
+              }} />
+              <span>{label}{statusText && <small>{statusText}</small>}</span>
+            </label>
+          })}</div>
         </fieldset>
+        {active && remainingUnselectedPending.length > 0 && (
+          <label className="inline-check skip-rest-check">
+            <input type="checkbox" checked={skipRest} onChange={e => setSkipRest(e.target.checked)} />
+            其余未勾选的待发平台（{remainingUnselectedPending.map(k => platforms.find(p => p.key === k)?.label).join("、")}）自动标为「不适用」
+          </label>
+        )}
         {error && <p className="inline-error" role="alert">{error}</p>}
       </div>
       <Actions close={close} saving={saving} text="确认登记" icon={<CalendarCheck size={16} />} />
+    </form>
+  </Dialog>
+}
+
+type ParsedBatchRow = {
+  key: string
+  folderName: string
+  folderPath: string
+  phoneId: string
+  seriesId: string | null
+  seriesName: string
+  generatedDate: string | null
+  product: string
+  autoMatched: boolean
+}
+
+/** 将粘贴的一行文件夹名或完整本地路径解析为待创建笔记预览行 */
+function parseBatchLine(
+  line: string,
+  index: number,
+  seriesList: Series[],
+  fallbackPhoneId: string,
+  fallbackSeriesId: string | null,
+  today: string,
+): ParsedBatchRow | null {
+  const cleaned = line.trim().replace(/^["']|["']$/g, "")
+  if (!cleaned) return null
+  const normalized = cleaned.replace(/[\\/]+$/, "")
+  const segments = normalized.split(/[\\/]/).filter(Boolean)
+  const folderName = segments.at(-1) ?? ""
+  if (!folderName || /^[.]{1,2}$/.test(folderName)) return null
+
+  const isPath = segments.length > 1 || /^[A-Za-z]:/.test(normalized)
+  const parentSegments = segments.slice(0, -1)
+
+  // 优先根据完整路径前缀或父目录名匹配已有系列
+  let matchedSeries: Series | undefined
+  if (isPath) {
+    const lowerNorm = normalized.toLocaleLowerCase()
+    matchedSeries = seriesList.find(s => {
+      if (s.path) {
+        const p = s.path.replace(/[\\/]+$/, "").toLocaleLowerCase()
+        if (lowerNorm.startsWith(p + "\\") || lowerNorm.startsWith(p + "/")) return true
+      }
+      return parentSegments.some(seg => seg.toLocaleLowerCase() === s.name.toLocaleLowerCase())
+    })
+  }
+
+  const chosenSeries = matchedSeries ?? (fallbackSeriesId ? seriesList.find(s => s.id === fallbackSeriesId) : undefined)
+  const phoneId = chosenSeries?.phoneId ?? fallbackPhoneId
+  const meta = parseFolderMetadata(folderName, today)
+
+  return {
+    key: `${index}-${folderName}`,
+    folderName,
+    folderPath: isPath ? normalized : "",
+    phoneId,
+    seriesId: chosenSeries?.id ?? null,
+    seriesName: chosenSeries?.name ?? "",
+    generatedDate: meta.generatedDate ?? today,
+    product: meta.product,
+    autoMatched: Boolean(matchedSeries),
+  }
+}
+
+export function BatchImportForm({ data, initialPhone, close, submit, saving, formError }: {
+  data: Workspace; initialPhone?: string; close: () => void; submit: Submit; saving: boolean; formError: string
+}) {
+  const today = dayKey()
+  const enabledPlatforms = data.settings?.defaultPlatforms ?? ALL_PLATFORM_KEYS
+  const [phoneId, setPhoneId] = useState(initialPhone ?? "")
+  const [seriesId, setSeriesId] = useState<string>(() => (initialPhone ? defaultNoteSeries(data.series, initialPhone) ?? "" : ""))
+  const [materialStage, setMaterialStage] = useState<Draft["materialStage"]>("ready")
+  const [text, setText] = useState("")
+  const [localError, setLocalError] = useState("")
+
+  const phoneSeries = data.series.filter(folder => !phoneId || folder.phoneId === phoneId)
+
+  const rows = useMemo(() => {
+    return text.split(/\r?\n/)
+      .map((line, index) => parseBatchLine(line, index, data.series, phoneId, seriesId || null, today))
+      .filter((row): row is ParsedBatchRow => row !== null)
+  }, [text, data.series, phoneId, seriesId, today])
+
+  const missingPhoneCount = rows.filter(row => !row.phoneId).length
+
+  function handleSubmit(event: FormEvent) {
+    event.preventDefault()
+    if (!rows.length) {
+      setLocalError("请先粘贴至少一条笔记文件夹名称或完整路径。")
+      return
+    }
+    if (missingPhoneCount > 0) {
+      setLocalError(`有 ${missingPhoneCount} 条笔记未能自动识别归属手机，请在上方选择默认手机。`)
+      return
+    }
+    setLocalError("")
+    const notes: Draft[] = rows.map(row => ({
+      phoneId: row.phoneId,
+      seriesId: row.seriesId,
+      folderName: row.folderName,
+      product: row.product,
+      model: "",
+      generatedDate: row.generatedDate,
+      folderPath: row.folderPath,
+      materialStage,
+      remarks: "",
+      publications: newPublications("pending", enabledPlatforms),
+    }))
+    void submit({ action: "batchCreateNotes", notes }, `已批量导入 ${notes.length} 条待发布笔记`)
+  }
+
+  return <Dialog wide title="批量导入待发布笔记"
+    description={"每行粘贴一个文件夹名（如 12-09-大黑牛床）或完整路径（如 Z:\\整案家具智能交付\\01.网红时尚A系列\\12-09-海盐沙发），自动提取日期、产品名并匹配系列归属手机。"}
+    close={close} error={formError || localError}>
+    <form onSubmit={handleSubmit}>
+      <div className="dialog-body batch-form">
+        <div className="batch-defaults">
+          <label>默认手机
+            <select value={phoneId} onChange={e => {
+              const nextPhone = e.target.value
+              setPhoneId(nextPhone)
+              setSeriesId(nextPhone ? defaultNoteSeries(data.series, nextPhone) ?? "" : "")
+              setLocalError("")
+            }}>
+              <option value="">按路径自动识别 / 手动选择</option>
+              {data.phones.map(phone => <option key={phone.id} value={phone.id}>{phone.id} · {phone.account}</option>)}
+            </select>
+          </label>
+          <label>默认系列（可选）
+            <select value={seriesId} onChange={e => {
+              const nextSeriesId = e.target.value
+              setSeriesId(nextSeriesId)
+              const found = data.series.find(s => s.id === nextSeriesId)
+              if (found && found.phoneId !== phoneId) setPhoneId(found.phoneId)
+              setLocalError("")
+            }}>
+              <option value="">不指定系列</option>
+              {phoneSeries.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
+            </select>
+          </label>
+          <label>默认素材状态
+            <select value={materialStage} onChange={e => setMaterialStage(e.target.value as Draft["materialStage"])}>
+              <option value="ready">素材就绪</option>
+              <option value="preparing">制作中</option>
+            </select>
+          </label>
+        </div>
+
+        <label>粘贴多行文件夹名或路径（单次最多 200 条）
+          <textarea rows={5} value={text} onChange={e => { setText(e.target.value); setLocalError("") }}
+            placeholder={"12-11-云朵沙发\n12-11-奶油茶几\nZ:\\整案家具智能交付\\01.网红时尚A系列\\12-11-极简休闲椅"} />
+        </label>
+
+        {rows.length > 0 && (
+          <div className="batch-preview">
+            <div className="batch-preview-head">
+              <strong>解析预览（共 {rows.length} 条）</strong>
+              {missingPhoneCount > 0
+                ? <span className="batch-warn">有 {missingPhoneCount} 条缺少手机归属</span>
+                : <span className="batch-ok">全部就绪 · 按默认平台（{enabledPlatforms.map(k => platforms.find(p => p.key === k)?.short).join("/")}）创建</span>}
+            </div>
+            <div className="batch-preview-scroll">
+              <table className="batch-preview-table">
+                <thead>
+                  <tr><th>文件夹名称</th><th>归属手机 / 系列</th><th>生成日期</th><th>产品名</th></tr>
+                </thead>
+                <tbody>
+                  {rows.slice(0, 50).map(row => {
+                    const phone = data.phones.find(p => p.id === row.phoneId)
+                    return <tr key={row.key} className={!row.phoneId ? "row-warn" : undefined}>
+                      <td><strong>{row.folderName}</strong></td>
+                      <td>
+                        {row.phoneId
+                          ? <span>{row.phoneId} · {phone?.account}{row.seriesName ? ` / ${row.seriesName}` : ""}{row.autoMatched ? "（自动匹配）" : ""}</span>
+                          : <span className="batch-warn">未指定手机</span>}
+                      </td>
+                      <td className="record-date">{row.generatedDate ?? "—"}</td>
+                      <td>{row.product || "—"}</td>
+                    </tr>
+                  })}
+                </tbody>
+              </table>
+              {rows.length > 50 && <p className="field-hint batch-more">仅预览前 50 条，提交时将导入全部 {rows.length} 条。</p>}
+            </div>
+          </div>
+        )}
+      </div>
+      <Actions close={close} saving={saving} text={rows.length ? `批量导入 ${rows.length} 条` : "批量导入"} icon={<ListPlus size={16} />} />
     </form>
   </Dialog>
 }
@@ -249,11 +536,24 @@ export function IntervalSettingsForm({ settings, customCount, close, submit, sav
   settings: Settings; customCount: number
 }) {
   const [days, setDays] = useState(String(settings.defaultIntervalDays))
-  return <Dialog title="设置全局发布间隔"
-    description="控制所有未单独设置的手机「距离下次发还有几天」的计算标准。" close={close} error={formError}>
+  const [enabledPlatforms, setEnabledPlatforms] = useState<Platform[]>(
+    settings.defaultPlatforms?.length ? settings.defaultPlatforms : [...ALL_PLATFORM_KEYS],
+  )
+  const [localError, setLocalError] = useState("")
+
+  return <Dialog title="发布规则设置"
+    description="配置全局默认发布间隔天数，以及新建/批量导入笔记时的默认启用平台。" close={close} error={formError || localError}>
     <form onSubmit={event => {
       event.preventDefault()
-      void submit({ action: "saveSettings", settings: { defaultIntervalDays: Number(days) } }, `已将全局发布间隔更新为每 ${days} 天`)
+      if (!enabledPlatforms.length) {
+        setLocalError("请至少勾选一个默认发布平台。")
+        return
+      }
+      setLocalError("")
+      void submit(
+        { action: "saveSettings", settings: { defaultIntervalDays: Number(days), defaultPlatforms: enabledPlatforms } },
+        `已更新发布规则（每 ${days} 天 · ${enabledPlatforms.length} 个默认平台）`,
+      )
     }}>
       <div className="dialog-body release-form">
         <label>全局默认间隔天数（{MIN_PUBLISH_INTERVAL}–{MAX_PUBLISH_INTERVAL} 天）
@@ -270,8 +570,25 @@ export function IntervalSettingsForm({ settings, customCount, close, submit, sav
           示例：设为每 {Number(days) || settings.defaultIntervalDays} 天，上次发布后第 {Number(days) || settings.defaultIntervalDays} 天显示「今日可发」，之前显示「还有 X 天」，之后显示「已超期 X 天」。
           {customCount > 0 ? ` 当前有 ${customCount} 台手机使用单独自定义间隔，不会受此影响。` : ""}
         </p>
+
+        <div className="form-divider">
+          <h3>新建笔记默认发布平台</h3>
+          <p>未勾选的平台在新建/批量导入时将自动标记为「不适用」，避免无效项堆积在待发布列表中。</p>
+        </div>
+        <div className="check-grid">
+          {platforms.map(({ key, label }) => {
+            const checked = enabledPlatforms.includes(key)
+            return <label key={key} className={checked ? "checked" : ""}>
+              <input type="checkbox" checked={checked} onChange={e => {
+                setEnabledPlatforms(old => e.target.checked ? [...old, key] : old.filter(v => v !== key))
+                setLocalError("")
+              }} />
+              <span>{label}</span>
+            </label>
+          })}
+        </div>
       </div>
-      <Actions close={close} saving={saving} text="保存间隔设置" icon={<SlidersHorizontal size={16} />} />
+      <Actions close={close} saving={saving} text="保存规则设置" icon={<SlidersHorizontal size={16} />} />
     </form>
   </Dialog>
 }

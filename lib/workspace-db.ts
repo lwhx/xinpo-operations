@@ -1,8 +1,8 @@
 import { initialNotes, initialPhones, initialSeries } from "./initial-data"
 import {
-  DEFAULT_PUBLISH_INTERVAL, MAX_PUBLISH_INTERVAL, MIN_PUBLISH_INTERVAL,
+  ALL_PLATFORM_KEYS, DEFAULT_PUBLISH_INTERVAL, MAX_PUBLISH_INTERVAL, MIN_PUBLISH_INTERVAL,
   dayKey, materialStages, platforms, publicationStages, validDate,
-  type Draft, type Note, type Phone, type Publications, type Series, type Settings, type Workspace,
+  type Draft, type Note, type Phone, type Platform, type Publications, type Series, type Settings, type Workspace,
 } from "./workspace"
 
 export class ApiError extends Error {
@@ -33,13 +33,52 @@ function noteFields(note: Draft) {
 }
 
 const defaultIntervalKey = "default_interval_days"
+const defaultPlatformsKey = "default_platforms"
 
-/** 确保历史数据库实例也具备自定义发布间隔所需的表和字段 */
+/** 确保本地空库与历史数据库实例都具备完整的表结构 */
 async function ensureIntervalSchema(db: D1Database) {
-  await db.prepare("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)").run()
-  const { results } = await db.prepare("PRAGMA table_info(phone_accounts)").all<{ name: string }>()
-  if (!results.some(column => column.name === "publish_interval_days")) {
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS phone_accounts (
+      id TEXT PRIMARY KEY,
+      account TEXT NOT NULL,
+      positioning TEXT NOT NULL,
+      phone_number TEXT NOT NULL DEFAULT '',
+      publish_interval_days INTEGER
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS series_folders (
+      id TEXT PRIMARY KEY,
+      phone_id TEXT NOT NULL REFERENCES phone_accounts(id),
+      name TEXT NOT NULL,
+      path TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS notes (
+      id TEXT PRIMARY KEY,
+      phone_id TEXT NOT NULL REFERENCES phone_accounts(id),
+      series_id TEXT REFERENCES series_folders(id),
+      folder_name TEXT NOT NULL,
+      product TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      generated_date TEXT,
+      folder_path TEXT NOT NULL DEFAULT '',
+      material_stage TEXT NOT NULL CHECK (material_stage IN ('preparing', 'ready', 'archived')),
+      remarks TEXT NOT NULL DEFAULT '',
+      publications TEXT NOT NULL CHECK (json_valid(publications)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1
+    )`),
+    db.prepare("CREATE INDEX IF NOT EXISTS notes_phone_idx ON notes (phone_id)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS app_metadata (key TEXT PRIMARY KEY)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"),
+  ])
+  const { results: phoneColumns } = await db.prepare("PRAGMA table_info(phone_accounts)").all<{ name: string }>()
+  if (!phoneColumns.some(column => column.name === "publish_interval_days")) {
     await db.prepare("ALTER TABLE phone_accounts ADD COLUMN publish_interval_days INTEGER").run()
+  }
+  const { results: seriesColumns } = await db.prepare("PRAGMA table_info(series_folders)").all<{ name: string }>()
+  if (!seriesColumns.some(column => column.name === "sort_order")) {
+    await db.prepare("ALTER TABLE series_folders ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0").run()
   }
 }
 
@@ -77,15 +116,29 @@ export async function readWorkspace(db: D1Database): Promise<Workspace> {
     db.prepare("SELECT id, account, positioning, phone_number AS phoneNumber, publish_interval_days AS intervalDays FROM phone_accounts ORDER BY id"),
     db.prepare("SELECT id, phone_id AS phoneId, name, path FROM series_folders ORDER BY " + seriesOrder),
     db.prepare(`SELECT ${dataColumns} FROM notes ORDER BY COALESCE(generated_date, '') DESC, created_at DESC, id DESC`),
-    db.prepare("SELECT key, value FROM app_settings WHERE key = ?").bind(defaultIntervalKey),
+    db.prepare("SELECT key, value FROM app_settings WHERE key IN (?, ?)").bind(defaultIntervalKey, defaultPlatformsKey),
   ])
-  const rawInterval = (settingsRows.results as { key: string; value: string }[])[0]?.value
+  const settingsMap = new Map((settingsRows.results as { key: string; value: string }[]).map(row => [row.key, row.value]))
+  const rawInterval = settingsMap.get(defaultIntervalKey)
   const parsedInterval = rawInterval ? Number(rawInterval) : NaN
   const defaultIntervalDays = Number.isInteger(parsedInterval)
     && parsedInterval >= MIN_PUBLISH_INTERVAL
     && parsedInterval <= MAX_PUBLISH_INTERVAL
     ? parsedInterval
     : DEFAULT_PUBLISH_INTERVAL
+  let defaultPlatforms: Platform[] = [...ALL_PLATFORM_KEYS]
+  const rawPlatforms = settingsMap.get(defaultPlatformsKey)
+  if (rawPlatforms) {
+    try {
+      const parsed = JSON.parse(rawPlatforms)
+      if (Array.isArray(parsed)) {
+        const valid = parsed.filter((item): item is Platform => typeof item === "string" && ALL_PLATFORM_KEYS.includes(item as Platform))
+        if (valid.length > 0) defaultPlatforms = [...new Set(valid)]
+      }
+    } catch {
+      // 忽略损坏配置，回退默认全平台
+    }
+  }
   return {
     phones: (phones.results as Phone[]).map(phone => ({
       ...phone,
@@ -93,7 +146,7 @@ export async function readWorkspace(db: D1Database): Promise<Workspace> {
     })),
     series: series.results as Series[],
     notes: (notes.results as NoteRow[]).map(row => ({ ...row, publications: JSON.parse(row.publications) })),
-    settings: { defaultIntervalDays },
+    settings: { defaultIntervalDays, defaultPlatforms },
   }
 }
 
@@ -193,9 +246,21 @@ function parsePhone(value: unknown): Phone {
   }
 }
 
+function parseDefaultPlatforms(value: unknown): Platform[] {
+  if (value === undefined || value === null) return [...ALL_PLATFORM_KEYS]
+  if (!Array.isArray(value)) throw new ApiError("默认发布平台配置无效。")
+  const valid = value.filter((item): item is Platform => typeof item === "string" && ALL_PLATFORM_KEYS.includes(item as Platform))
+  const unique = [...new Set(valid)]
+  if (!unique.length || unique.length !== value.length) throw new ApiError("请至少选择一个有效的默认发布平台。")
+  return unique
+}
+
 function parseSettings(value: unknown): Settings {
   const item = object(value)
-  return { defaultIntervalDays: intervalDays(item.defaultIntervalDays, true)! }
+  return {
+    defaultIntervalDays: intervalDays(item.defaultIntervalDays, true)!,
+    defaultPlatforms: parseDefaultPlatforms(item.defaultPlatforms),
+  }
 }
 
 function updatePhone(db: D1Database, phone: Phone) {
@@ -204,8 +269,12 @@ function updatePhone(db: D1Database, phone: Phone) {
 }
 
 function updateSettings(db: D1Database, settings: Settings) {
-  return db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-    .bind(defaultIntervalKey, String(settings.defaultIntervalDays))
+  return [
+    db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .bind(defaultIntervalKey, String(settings.defaultIntervalDays)),
+    db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .bind(defaultPlatformsKey, JSON.stringify(settings.defaultPlatforms)),
+  ]
 }
 
 function parseSeries(value: unknown): Omit<Series, "id"> {
@@ -287,6 +356,26 @@ async function saveNote(db: D1Database, payload: Json) {
   return { id }
 }
 
+async function batchCreateNotes(db: D1Database, payload: Json) {
+  const rawList = array(payload.notes, 200)
+  if (!rawList.length) throw new ApiError("请至少添加一条待导入的笔记。")
+  const parsed = rawList.map(parseNote)
+  const { results: existingSeries } = await db.prepare("SELECT id, phone_id AS phoneId FROM series_folders").all<{ id: string; phoneId: string }>()
+  const seriesPhone = new Map(existingSeries.map(item => [item.id, item.phoneId]))
+  for (const note of parsed) {
+    if (note.seriesId && seriesPhone.get(note.seriesId) !== note.phoneId) {
+      throw new ApiError(`笔记「${note.folderName}」所选系列不属于 ${note.phoneId} 号手机。`)
+    }
+  }
+  const now = new Date().toISOString()
+  const statements = parsed.map(note => {
+    const id = crypto.randomUUID()
+    return db.prepare(`INSERT INTO notes (${columns}) VALUES (${placeholders})`).bind(id, ...noteFields(note), now, now)
+  })
+  await db.batch(statements)
+  return { added: parsed.length }
+}
+
 function checkRevision(result: D1Result) {
   if (!result.meta.changes) throw new ApiError("这条记录已在其他页面更新或删除，请刷新后重试。", 409)
 }
@@ -341,7 +430,7 @@ async function importBackup(db: D1Database, payload: Json) {
   })
   const settings = includeSettings ? phones.map(value => updatePhone(db, parsePhone(value))) : []
   if (includeSettings && backup.settings !== undefined) {
-    settings.push(updateSettings(db, parseSettings(backup.settings)))
+    settings.push(...updateSettings(db, parseSettings(backup.settings)))
   }
   const batch = [...newSeries, ...inserts, ...settings, ...seriesUpdates]
   if (includeSettings && backupSeriesIds.size) batch.push(applySeriesOrder(db, [...backupSeriesIds]))
@@ -355,6 +444,8 @@ export async function mutate(db: D1Database, payload: Json) {
   switch (payload.action) {
     case "saveNote":
       return saveNote(db, payload)
+    case "batchCreateNotes":
+      return batchCreateNotes(db, payload)
     case "deleteNote": {
       const result = await db.prepare("DELETE FROM notes WHERE id = ? AND revision = ?")
         .bind(noteId(payload.id), revision(payload.revision)).run()
@@ -365,7 +456,7 @@ export async function mutate(db: D1Database, payload: Json) {
       await updatePhone(db, parsePhone(payload.phone)).run()
       return {}
     case "saveSettings":
-      await updateSettings(db, parseSettings(payload.settings)).run()
+      await db.batch(updateSettings(db, parseSettings(payload.settings)))
       return {}
     case "createSeries": {
       const series = parseSeries(payload.series)

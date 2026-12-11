@@ -7,6 +7,26 @@ export const metadata: Metadata = {
   icons: { icon: "/favicon.svg" },
 }
 
+const themeBootScript = `(() => {
+  try {
+    const savedTheme = localStorage.getItem("xinpo-theme");
+    const theme = savedTheme === "dark" || savedTheme === "light"
+      ? savedTheme
+      : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.dataset.theme = theme;
+    const validStyles = ["swiss", "minimal-gold", "polaris", "bento", "dimensional", "soft-ui"];
+    const savedStyle = localStorage.getItem("xinpo-style");
+    document.documentElement.dataset.style = savedStyle && validStyles.includes(savedStyle) ? savedStyle : "swiss";
+  } catch {}
+})();`
+
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="zh-CN"><body>{children}</body></html>
+  return (
+    <html lang="zh-CN" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeBootScript }} />
+      </head>
+      <body>{children}</body>
+    </html>
+  )
 }

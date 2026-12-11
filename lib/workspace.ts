@@ -18,6 +18,7 @@ export const materialStages = { preparing: "制作中", ready: "素材就绪", a
 export const DEFAULT_PUBLISH_INTERVAL = 3
 export const MIN_PUBLISH_INTERVAL = 1
 export const MAX_PUBLISH_INTERVAL = 60
+export const ALL_PLATFORM_KEYS: Platform[] = platforms.map(({ key }) => key)
 
 export type Publication = { status: keyof typeof publicationStages; date: string | null }
 export type Publications = Record<Platform, Publication>
@@ -29,7 +30,7 @@ export type Phone = {
   intervalDays: number | null
 }
 export type Series = { id: string; phoneId: string; name: string; path: string }
-export type Settings = { defaultIntervalDays: number }
+export type Settings = { defaultIntervalDays: number; defaultPlatforms: Platform[] }
 export type Draft = {
   phoneId: string
   seriesId: string | null
@@ -51,8 +52,31 @@ export type Backup = Omit<Workspace, "settings"> & {
   exportedAt: string
 }
 
-export function newPublications(status: Publication["status"] = "pending"): Publications {
-  return Object.fromEntries(platforms.map(({ key }) => [key, { status, date: null }])) as Publications
+export function newPublications(
+  status: Publication["status"] = "pending",
+  enabledPlatforms?: Platform[],
+): Publications {
+  const enabled = enabledPlatforms && enabledPlatforms.length > 0 ? new Set(enabledPlatforms) : null
+  return Object.fromEntries(platforms.map(({ key }) => [
+    key,
+    { status: enabled && !enabled.has(key) ? "skipped" : status, date: null },
+  ])) as Publications
+}
+
+/** 从文件夹名称（如 12-09-大黑牛床）提取生成日期与产品名称 */
+export function parseFolderMetadata(folderName: string, today = dayKey()): { generatedDate: string | null; product: string } {
+  const trimmed = folderName.trim()
+  const parts = trimmed.match(/^(\d{1,2})-(\d{1,2})[-\s_]*(.+)$/)
+  if (!parts) return { generatedDate: null, product: "" }
+  const month = parts[1].padStart(2, "0")
+  const day = parts[2].padStart(2, "0")
+  const currentYear = today.slice(0, 4)
+  let candidate = `${currentYear}-${month}-${day}`
+  if (candidate > today) candidate = `${Number(currentYear) - 1}-${month}-${day}`
+  return {
+    generatedDate: validDate(candidate) ? candidate : null,
+    product: parts[3].trim(),
+  }
 }
 
 /** 获取北京时间（Asia/Shanghai）的 YYYY-MM-DD 日期字符串 */
