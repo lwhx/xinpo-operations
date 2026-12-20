@@ -186,7 +186,7 @@ export function NoteForm({ note, data, initialPhone, close, submit, saving, form
               }}>
                 {Object.entries(publicationStages).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
               </select>
-              <input type="date" aria-label={label + "实际发布日期"} min={draft.generatedDate ?? undefined} max={today} disabled={publication.status !== "published"} value={publication.date ?? ""} onChange={e => changePublication(key, { date: e.target.value || null })} />
+              <input type="date" aria-label={label + "实际发布日期"} min={draft.generatedDate ?? undefined} disabled={publication.status !== "published"} value={publication.date ?? ""} onChange={e => changePublication(key, { date: e.target.value || null })} />
             </div>
           })}
         </div>
@@ -267,7 +267,7 @@ export function ReleaseForm({ note, notes, phones, close, submit, saving, formEr
           )}
         </select></label>
         {active && <div className="field-hint">{phones.find(phone => phone.id === active.phoneId)?.account} · 生成日期 {active.generatedDate ?? "未登记"}</div>}
-        <label>实际发布日期<input type="date" value={date} required max={today} min={active?.generatedDate ?? undefined} onChange={e => setDate(e.target.value)} /></label>
+        <label>实际发布日期<input type="date" value={date} required min={active?.generatedDate ?? undefined} onChange={e => setDate(e.target.value)} /></label>
         <fieldset>
           <div className="fieldset-head">
             <legend>本次发布平台</legend>
