@@ -163,9 +163,9 @@ function field(value: unknown, label: string, max: number, required = false): st
   return value.trim()
 }
 
-function date(value: unknown, label: string) {
+function date(value: unknown, label: string, allowFuture = false) {
   if (!value) return null
-  if (!validDate(value) || value > dayKey()) throw new ApiError(`${label}必须是今天或此前的有效日期。`)
+  if (!validDate(value) || (!allowFuture && value > dayKey())) throw new ApiError(allowFuture ? `${label}必须是有效日期。` : `${label}必须是今天或此前的有效日期。`)
   return value
 }
 
@@ -206,7 +206,7 @@ function parseNote(value: unknown): Draft {
     const entry = object(requested[key])
     const status = field(entry.status, label + "发布状态", 20, true)
     if (!Object.hasOwn(publicationStages, status)) throw new ApiError(label + "发布状态无效。")
-    const actual = status === "published" ? date(entry.date, label + "实际发布日期") : null
+    const actual = status === "published" ? date(entry.date, label + "实际发布日期", true) : null
     if (actual && generatedDate && actual < generatedDate) {
       throw new ApiError(label + "实际发布日期早于图文生成日期，请检查。")
     }
